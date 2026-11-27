@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import socket
 import threading
 import time
@@ -14,6 +15,10 @@ from typing import Any, Dict, List, Optional
 from modbus_transport import ModbusRobotHub
 from protocol import decode_response, encode_request, step_to_ascii_args
 from safety import SafetyLimits, SafetyValidator, SafetyViolationError
+
+
+class MotionBusyError(RuntimeError):
+    """Levantada quando já existe uma trajetória ou movimento físico em execução."""
 
 
 class RobotSocketHub:
@@ -132,6 +137,7 @@ class BridgeController:
         self.validator = SafetyValidator(self.limits)
         self.armed = bool(settings.get("armed_on_startup", False))
         self._lock = threading.Lock()
+        self._motion_lock = threading.Lock()
         self.audit_log_path = Path(settings.get("audit_log_path", "logs/bridge_audit.jsonl"))
         self.audit_log_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -205,6 +211,36 @@ class BridgeController:
         self.audit("emergency_stop", errors=errors)
         return {"ok": len(errors) == 0, "armed": False, "errors": errors}
 
+    def _estimate_duration_s(self, steps: List[Dict[str, Any]]) -> float:
+        """Estima duração mínima da trajetória (a Speed=100%) + overhead de handshake 10 Hz."""
+        total = 0.0
+        prev_xyz: Optional[tuple[float, float, float]] = None
+        for st in steps:
+            cmd = str(st.get("cmd", "")).upper()
+            if cmd == "WAIT":
+                total += float(st.get("seconds", 0.0))
+            elif cmd == "MOVE_L":
+                p = st["pose"]
+                cur = (float(p["x"]), float(p["y"]), float(p["z"]))
+                vel = max(float(st.get("vel_mm_s", 50.0)), 1.0)
+                if prev_xyz is not None:
+                    total += math.dist(prev_xyz, cur) / vel
+                total += 0.15  # overhead médio de handshake Modbus 10 Hz
+                prev_xyz = cur
+            elif cmd == "MOVE_ARC":
+                p = st["end_pose"]
+                v = st["via_pose"]
+                vel = max(float(st.get("vel_mm_s", 50.0)), 1.0)
+                p_xyz = (float(p["x"]), float(p["y"]), float(p["z"]))
+                v_xyz = (float(v["x"]), float(v["y"]), float(v["z"]))
+                if prev_xyz is not None:
+                    total += (math.dist(prev_xyz, v_xyz) + math.dist(v_xyz, p_xyz)) / vel
+                total += 0.15
+                prev_xyz = p_xyz
+            elif cmd in ("MOVE_J", "SET_DO", "STOP"):
+                total += 0.20
+        return round(total, 2)
+
     def run_steps(self, steps: List[Dict[str, Any]], dry_run: bool = True) -> Dict[str, Any]:
         self.validator.validate_trajectory(steps)
         ascii_preview = [
@@ -213,18 +249,35 @@ class BridgeController:
         ]
 
         if dry_run:
+            est_s = self._estimate_duration_s(steps)
             self.audit("dry_run_trajectory", steps=len(steps))
-            return {
+            resp: Dict[str, Any] = {
                 "ok": True,
                 "dry_run": True,
                 "steps_validated": len(steps),
+                "estimated_duration_s_at_100pct": est_s,
                 "preview": ascii_preview,
             }
+            if est_s > 45.0:
+                resp["timeout_warning"] = (
+                    f"Duração estimada ({est_s}s a Speed=100%) próxima ou acima do limite HTTP de 60s. "
+                    "Divida em lotes menores (e lembre que Speed=10% no Teach Pendant multiplica o tempo por ~10x)."
+                )
+            return resp
 
         only_read = all(str(st.get("cmd", "")).upper() == "GET_POSE" for st in steps)
         if not only_read and not self.armed:
             raise SafetyViolationError(
                 "Ponte desarmada (armed=false). Execute dry_run=true e arme com confirmação humana antes."
+            )
+
+        if only_read:
+            results = [{"step_index": idx, **self.hub.execute_step(step)} for idx, step in enumerate(steps)]
+            return {"ok": True, "dry_run": False, "steps_executed": len(steps), "results": results}
+
+        if not self._motion_lock.acquire(blocking=False):
+            raise MotionBusyError(
+                "Já existe um movimento ou trajetória física em execução. Aguarde concluir ou acione /stop."
             )
 
         results: List[Dict[str, Any]] = []
@@ -257,6 +310,8 @@ class BridgeController:
                 makita_failsafe_off=failsafe_ok,
             )
             raise
+        finally:
+            self._motion_lock.release()
 
     def read_raw_registers(self, start_addr: int, count: int, fc: int = 0x03) -> Dict[str, Any]:
         if not isinstance(self.hub, ModbusRobotHub):
@@ -349,6 +404,8 @@ def make_http_server(controller: BridgeController, host: str, port: int) -> Thre
                 self._send_json(404, {"ok": False, "error": f"Rota não encontrada: {self.path}"})
             except SafetyViolationError as exc:
                 self._send_json(400, {"ok": False, "error": f"SafetyViolationError: {exc}"})
+            except MotionBusyError as exc:
+                self._send_json(409, {"ok": False, "error": f"MotionBusyError: {exc}"})
             except NotImplementedError as exc:
                 self._send_json(501, {"ok": False, "error": str(exc)})
             except TimeoutError as exc:

@@ -17,9 +17,10 @@ BRIDGE_DIR = Path(__file__).resolve().parent.parent
 if str(BRIDGE_DIR) not in sys.path:
     sys.path.insert(0, str(BRIDGE_DIR))
 
-from bridge_server import BridgeController, make_http_server  # noqa: E402
+from bridge_server import BridgeController, MotionBusyError, make_http_server  # noqa: E402
 from mock_hcr14_client import MockModbusHCR14, MockSocketRobot  # noqa: E402
 from modbus_transport import (  # noqa: E402
+    ACK_REG_ADDR,
     CMD_BASE_ADDR,
     LocalModbusCommandServer,
     ModbusTCPClient,
@@ -279,6 +280,91 @@ class TestModbusServerAndHybridE2E(unittest.TestCase):
                     )
                 self.assertEqual(ctrl.hub.cmd_server.get_register(CMD_BASE_ADDR), 0)
             finally:
+                ctrl.stop()
+
+    def test_seq_anticollision_after_bridge_restart(self) -> None:
+        """Garante que _next_seq nunca colide com MB_ACK pré-existente no controlador."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            settings = {
+                "transport": "modbus",
+                "modbus_host": "127.0.0.1",
+                "modbus_port": 502,
+                "modbus_command_server_host": "127.0.0.1",
+                "modbus_command_server_port": 0,
+                "auth_token": "tok",
+                "audit_log_path": str(Path(tmpdir) / "audit.jsonl"),
+            }
+            ctrl = BridgeController(settings)
+            ctrl.start()
+            try:
+                ctrl.hub._seq = 500
+                ctrl.hub.cmd_server.set_registers(ACK_REG_ADDR, [501])
+                seq = ctrl.hub._next_seq()
+                self.assertNotEqual(seq, 501)
+                self.assertEqual(seq, 502)
+            finally:
+                ctrl.stop()
+
+    def test_single_rtt_bulk_telemetry_and_latency(self) -> None:
+        """Verifica telemetria em 1 RTT sobre conexão TCP persistente e mede velocidade."""
+        mock = MockModbusHCR14(notebook_cmd_port=0)
+        mock.robot_server.start()
+        mock._set_pose([588.4, 781.4, -13.7, -179.8, -0.9, -139.6])
+        mock._set_joints([61.1, -117.8, -91.6, -61.4, 90.2, 110.8])
+        mock.robot_server.set_registers(330, [35, 36, 37, 38, 40, 41])
+        cli = ModbusTCPClient("127.0.0.1", mock.robot_port, unit_id=1)
+        try:
+            t0 = time.perf_counter()
+            for _ in range(50):
+                telem = cli.read_telemetry_fast()
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0 / 50.0
+            self.assertEqual(telem["telemetry_mode"], "single_rtt_bulk")
+            self.assertAlmostEqual(telem["live_pose"]["z"], -13.7, places=1)
+            self.assertEqual(telem["joint_temps_c"], [35, 36, 37, 38, 40, 41])
+            self.assertLess(elapsed_ms, 15.0)
+        finally:
+            cli.close()
+            mock.robot_server.stop()
+
+    def test_concurrent_motion_returns_409_conflict(self) -> None:
+        """Garante exclusão mútua de movimento físico (HTTP 409 Conflict) contra corrupção de registradores."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            settings = {
+                "transport": "modbus",
+                "modbus_host": "127.0.0.1",
+                "modbus_port": 502,
+                "modbus_command_server_host": "127.0.0.1",
+                "modbus_command_server_port": 0,
+                "auth_token": "tok",
+                "socket_timeout_s": 2.0,
+                "audit_log_path": str(Path(tmpdir) / "audit.jsonl"),
+            }
+            ctrl = BridgeController(settings)
+            ctrl.start()
+            httpd = make_http_server(ctrl, "127.0.0.1", 0)
+            http_port = httpd.server_address[1]
+            t_http = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t_http.start()
+            try:
+                ctrl.set_armed(True, operator_confirmed=True)
+                # Dispara WAIT de 0.35s em thread 1 ocupando _motion_lock
+                t1 = threading.Thread(
+                    target=lambda: ctrl.run_steps([{"cmd": "WAIT", "seconds": 0.35}], dry_run=False)
+                )
+                t1.start()
+                time.sleep(0.05)
+                code, err = _http_json(
+                    f"http://127.0.0.1:{http_port}/command",
+                    "POST",
+                    "tok",
+                    {"step": {"cmd": "WAIT", "seconds": 0.05}, "dry_run": False},
+                )
+                t1.join(timeout=2.0)
+                self.assertEqual(code, 409)
+                self.assertIn("MotionBusyError", err["error"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
                 ctrl.stop()
 
 

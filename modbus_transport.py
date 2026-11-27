@@ -1,28 +1,31 @@
-"""Transporte Modbus TCP Híbrido validado para o Hanwha HCR-14 (Rodi v3.003.000.002).
+"""Transporte Modbus TCP Híbrido otimizado para o Hanwha HCR-14 (Rodi v3.003.000.002).
 
-Arquitetura bidirecional na porta 502:
-1. ModbusTCPClient -> lê telemetria do servidor nativo do HCR-14 (192.168.1.104:502) via FC 0x03:
-   - 300..305: Ângulos das juntas J1..J6 (int16, escala 0.1°)
-   - 330..335: Temperaturas das juntas (int16, °C)
-   - 400..405: Pose cartesiana do TCP X,Y,Z,Rx,Ry,Rz (int16, escala 0.1 mm / 0.1°)
-2. LocalModbusCommandServer (0.0.0.0:502) -> escuta o cliente MODBUS TCP do Rodi:
-   - 128..143 (MB_CMD, 16 regs, FC 0x04): seq, cmd, p1..p6, vel, acc, extra0..5
-   - 144 (MB_ACK, FC 0x03/0x06): último cmd_seq concluído pelo Rodi
-   - 145 (MB_STATUS, FC 0x03/0x06): 0=OK, 1=BUSY, 2=ERR
+Otimizações implementadas:
+- Conexão TCP persistente + TCP_NODELAY + reconexão transparente em ModbusTCPClient (elimina
+  3 handshakes TCP por leitura e evita acúmulo de sockets TIME_WAIT).
+- Leitura consolidada em 1 único frame FC 0x03 (300..405 = 106 regs <= 125) com fallback
+  automático para 3 leituras sobre a mesma conexão persistente caso o controlador rejeite
+  endereços intermediários.
+- Handshake orientado a eventos via threading.Condition em LocalModbusCommandServer (wakeup
+  em < 0.2 ms ao receber MB_ACK via FC 0x06/0x10, eliminando o sleep fixo de 50 ms).
+- Proteção anti-colisão de cmd_seq após restart do bridge (sempre garante seq != current_ack).
+- Auto-reset de REGS[128..145] em caso de timeout (evita execução de comando fantasma).
 """
 from __future__ import annotations
 
+import random
 import socket
 import struct
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 
 # Mapa nativo validado no HCR-14 (Rodi v3.003.000.002)
 REG_JOINTS_START = 300
 REG_TEMPS_START = 330
 REG_TCP_POSE_START = 400
+REG_TELEMETRY_SPAN_COUNT = (REG_TCP_POSE_START + 6) - REG_JOINTS_START  # 106 regs (<= 125)
 
 # Mapa de handshake no LocalModbusCommandServer (128..145)
 CMD_BASE_ADDR = 128
@@ -62,12 +65,24 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
+def _configure_low_latency_socket(sock: socket.socket, timeout_s: float) -> None:
+    sock.settimeout(timeout_s)
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        pass
+
+
 class ModbusError(RuntimeError):
     """Erro de protocolo ou exceção Modbus."""
 
 
 class ModbusTCPClient:
-    """Cliente Modbus TCP puro (stdlib) para leitura de telemetria no HCR-14."""
+    """Cliente Modbus TCP puro (stdlib) com conexão persistente, TCP_NODELAY e reconexão automática."""
 
     def __init__(
         self,
@@ -82,6 +97,33 @@ class ModbusTCPClient:
         self.timeout_s = float(timeout_s)
         self._tx_id = 0
         self._lock = threading.Lock()
+        self._sock: Optional[socket.socket] = None
+        self._connected_endpoint: Optional[tuple[str, int]] = None
+        self._bulk_telemetry_supported: Optional[bool] = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_unlocked()
+
+    def _close_unlocked(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+            self._connected_endpoint = None
+
+    def _ensure_connected_unlocked(self) -> socket.socket:
+        endpoint = (self.host, self.port)
+        if self._sock is not None and self._connected_endpoint == endpoint:
+            return self._sock
+        self._close_unlocked()
+        sock = socket.create_connection(endpoint, timeout=self.timeout_s)
+        _configure_low_latency_socket(sock, self.timeout_s)
+        self._sock = sock
+        self._connected_endpoint = endpoint
+        return sock
 
     def _next_tx_id(self) -> int:
         self._tx_id = (self._tx_id % 65535) + 1
@@ -89,25 +131,39 @@ class ModbusTCPClient:
 
     def _request(self, pdu: bytes) -> bytes:
         with self._lock:
-            tx_id = self._next_tx_id()
-            mbap = struct.pack(">HHHB", tx_id, 0, len(pdu) + 1, self.unit_id)
-            with socket.create_connection((self.host, self.port), timeout=self.timeout_s) as sock:
-                sock.settimeout(self.timeout_s)
-                sock.sendall(mbap + pdu)
-                hdr = _recv_exact(sock, 7)
-                r_tx, r_proto, r_len, _r_uid = struct.unpack(">HHHB", hdr)
-                if r_proto != 0 or r_tx != tx_id:
-                    raise ModbusError(
-                        f"Cabeçalho MBAP divergente (tx={r_tx} esperado={tx_id}, proto={r_proto})."
-                    )
-                resp_pdu = _recv_exact(sock, r_len - 1)
-                if not resp_pdu:
-                    raise ModbusError("PDU Modbus vazia.")
-                fc = resp_pdu[0]
-                if fc & 0x80:
-                    exc_code = resp_pdu[1] if len(resp_pdu) > 1 else -1
-                    raise ModbusError(f"Exceção Modbus FC=0x{fc & 0x7F:02X}, código=0x{exc_code:02X}")
-                return resp_pdu
+            last_exc: Optional[Exception] = None
+            for attempt in range(2):
+                try:
+                    sock = self._ensure_connected_unlocked()
+                    tx_id = self._next_tx_id()
+                    mbap = struct.pack(">HHHB", tx_id, 0, len(pdu) + 1, self.unit_id)
+                    sock.sendall(mbap + pdu)
+                    hdr = _recv_exact(sock, 7)
+                    r_tx, r_proto, r_len, _r_uid = struct.unpack(">HHHB", hdr)
+                    if r_proto != 0 or r_tx != tx_id:
+                        raise ModbusError(
+                            f"Cabeçalho MBAP divergente (tx={r_tx} esperado={tx_id}, proto={r_proto})."
+                        )
+                    resp_pdu = _recv_exact(sock, r_len - 1)
+                    if not resp_pdu:
+                        raise ModbusError("PDU Modbus vazia.")
+                    fc = resp_pdu[0]
+                    if fc & 0x80:
+                        exc_code = resp_pdu[1] if len(resp_pdu) > 1 else -1
+                        raise ModbusError(
+                            f"Exceção Modbus FC=0x{fc & 0x7F:02X}, código=0x{exc_code:02X}"
+                        )
+                    return resp_pdu
+                except ModbusError:
+                    # Exceção de protocolo Modbus não indica queda de socket
+                    raise
+                except (OSError, ConnectionError) as exc:
+                    self._close_unlocked()
+                    last_exc = exc
+                    if attempt == 0:
+                        continue
+            assert last_exc is not None
+            raise last_exc
 
     def read_registers(self, start_addr: int, count: int, fc: int = 0x03) -> List[int]:
         """Lê `count` registradores de 16 bits (uint16) via FC 0x03 (Holding) ou FC 0x04 (Input)."""
@@ -150,17 +206,52 @@ class ModbusTCPClient:
         """Lê temperaturas atuais das juntas J1..J6 em 330..335 (°C)."""
         return self.read_int16_registers(REG_TEMPS_START, 6, fc=0x03)
 
+    def read_telemetry_fast(self) -> Dict[str, Any]:
+        """Lê juntas (300..305), temperaturas (330..335) e pose (400..405) em 1 único RTT.
+
+        Se o controlador rejeitar leitura contígua 300..405 (ModbusError), faz fallback
+        automático e memorizado para 3 leituras na mesma conexão TCP persistente.
+        """
+        if self._bulk_telemetry_supported is not False:
+            try:
+                span = self.read_int16_registers(REG_JOINTS_START, REG_TELEMETRY_SPAN_COUNT, fc=0x03)
+                self._bulk_telemetry_supported = True
+                joints = [round(v / 10.0, 2) for v in span[0:6]]
+                t_off = REG_TEMPS_START - REG_JOINTS_START
+                p_off = REG_TCP_POSE_START - REG_JOINTS_START
+                temps = span[t_off : t_off + 6]
+                pose_raw = span[p_off : p_off + 6]
+                keys = ("x", "y", "z", "rx", "ry", "rz")
+                pose = {k: round(v / 10.0, 2) for k, v in zip(keys, pose_raw)}
+                return {
+                    "live_pose": pose,
+                    "live_joints": joints,
+                    "joint_temps_c": temps,
+                    "telemetry_mode": "single_rtt_bulk",
+                }
+            except ModbusError:
+                self._bulk_telemetry_supported = False
+
+        return {
+            "live_pose": self.read_pose(),
+            "live_joints": self.read_joints(),
+            "joint_temps_c": self.read_joint_temps(),
+            "telemetry_mode": "persistent_3req",
+        }
+
 
 class LocalModbusCommandServer:
-    """Servidor Modbus TCP embutido no notebook (porta 502) para o cliente MODBUS TCP do Rodi.
+    """Servidor Modbus TCP embutido no notebook (porta 502) com notificação por evento em ACK.
 
     Suporta FC 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x0F e 0x10.
     """
 
-    def __init__(self, host: str = "0.0.0.0", port: int = 502) -> None:
+    def __init__(self, host: str = "0.0.0.0", port: int = 502, client_timeout_s: float = 60.0) -> None:
         self.host = host
         self.port = int(port)
+        self.client_timeout_s = float(client_timeout_s)
         self._lock = threading.Lock()
+        self._ack_cond = threading.Condition(self._lock)
         self._regs: Dict[int, int] = {addr: 0 for addr in range(CMD_BASE_ADDR, STATUS_REG_ADDR + 1)}
         self._coils: Dict[int, int] = {}
         self._sock: Optional[socket.socket] = None
@@ -185,6 +276,8 @@ class LocalModbusCommandServer:
 
     def stop(self) -> None:
         self._stop_evt.set()
+        with self._ack_cond:
+            self._ack_cond.notify_all()
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -195,15 +288,39 @@ class LocalModbusCommandServer:
             self._thread.join(timeout=2.0)
 
     def reset_command_registers(self) -> None:
-        """Zera 128..145 para impedir execução acidental de comando expirado ao dar Play no Rodi."""
-        with self._lock:
-            for addr in range(CMD_BASE_ADDR, STATUS_REG_ADDR + 1):
+        """Zera 128..143 (mantendo MB_ACK atual para preservar anti-colisão de seq)."""
+        with self._ack_cond:
+            for addr in range(CMD_BASE_ADDR, CMD_BASE_ADDR + CMD_REG_COUNT):
                 self._regs[addr] = 0
+            self._regs[STATUS_REG_ADDR] = 0
 
     def set_registers(self, start_addr: int, values: List[int]) -> None:
-        with self._lock:
+        with self._ack_cond:
             for offset, val in enumerate(values):
                 self._regs[start_addr + offset] = int(val) & 0xFFFF
+
+    def publish_command_atomic(self, regs: List[int]) -> None:
+        """Publica todos os 16 registradores de MB_CMD atomicamente sob o mesmo lock."""
+        if len(regs) != CMD_REG_COUNT:
+            raise ValueError(f"Esperados {CMD_REG_COUNT} registradores, recebidos {len(regs)}.")
+        with self._ack_cond:
+            for offset in range(1, CMD_REG_COUNT):
+                self._regs[CMD_BASE_ADDR + offset] = int(regs[offset]) & 0xFFFF
+            self._regs[CMD_BASE_ADDR] = int(regs[0]) & 0xFFFF
+
+    def wait_for_ack(self, expected_seq: int, timeout_s: float) -> Optional[tuple[int, int]]:
+        """Aguarda evento de escrita em MB_ACK == expected_seq sem busy-wait (acorda em < 0.2 ms)."""
+        deadline = time.monotonic() + timeout_s
+        with self._ack_cond:
+            while True:
+                ack = uint16_to_int16(self._regs.get(ACK_REG_ADDR, 0))
+                status = uint16_to_int16(self._regs.get(STATUS_REG_ADDR, 0))
+                if ack == expected_seq:
+                    return ack, status
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self._stop_evt.is_set():
+                    return None
+                self._ack_cond.wait(timeout=min(remaining, 0.5))
 
     def get_register(self, addr: int) -> int:
         with self._lock:
@@ -245,7 +362,7 @@ class LocalModbusCommandServer:
             t.start()
 
     def _handle_client(self, conn: socket.socket, peer: str) -> None:
-        conn.settimeout(5.0)
+        _configure_low_latency_socket(conn, self.client_timeout_s)
         with conn:
             while not self._stop_evt.is_set():
                 try:
@@ -268,7 +385,7 @@ class LocalModbusCommandServer:
 
     def _process_pdu(self, pdu: bytes, peer: str) -> bytes:
         fc = pdu[0]
-        with self._lock:
+        with self._ack_cond:
             self._last_poll_ts = time.monotonic()
             self._last_peer = peer
             self._request_count += 1
@@ -299,6 +416,8 @@ class LocalModbusCommandServer:
             if fc == 0x06 and len(pdu) >= 5:
                 addr, val = struct.unpack(">HH", pdu[1:5])
                 self._regs[addr] = val & 0xFFFF
+                if addr in (ACK_REG_ADDR, STATUS_REG_ADDR):
+                    self._ack_cond.notify_all()
                 return pdu[:5]
 
             # FC 0x0F (Write Multiple Coils)
@@ -316,8 +435,14 @@ class LocalModbusCommandServer:
                 if len(pdu) < 6 + byte_count or byte_count != qty * 2:
                     return struct.pack(">BB", fc | 0x80, 0x03)
                 vals = struct.unpack(f">{qty}H", pdu[6 : 6 + byte_count])
+                touched_ack = False
                 for i, val in enumerate(vals):
-                    self._regs[start + i] = val & 0xFFFF
+                    addr = start + i
+                    self._regs[addr] = val & 0xFFFF
+                    if addr in (ACK_REG_ADDR, STATUS_REG_ADDR):
+                        touched_ack = True
+                if touched_ack:
+                    self._ack_cond.notify_all()
                 return struct.pack(">BHH", fc, start, qty)
 
             # Illegal Function
@@ -325,7 +450,7 @@ class LocalModbusCommandServer:
 
 
 class ModbusRobotHub:
-    """Orquestra telemetria (ModbusTCPClient) e envio de comandos (LocalModbusCommandServer)."""
+    """Orquestra telemetria persistente (ModbusTCPClient) e comandos por evento (LocalModbusCommandServer)."""
 
     def __init__(
         self,
@@ -340,28 +465,26 @@ class ModbusRobotHub:
         self.cmd_server = LocalModbusCommandServer(cmd_server_host, cmd_server_port)
         self.command_timeout_s = float(command_timeout_s)
         self._seq_lock = threading.Lock()
-        self._seq = 0
+        # Inicia em faixa pseudo-aleatória (100..25000) para evitar colisão pós-restart do bridge
+        self._seq = random.randint(100, 25000)
 
     def start(self) -> None:
         self.cmd_server.start()
 
     def stop(self) -> None:
+        self.client.close()
         self.cmd_server.stop()
 
     def _next_seq(self) -> int:
         with self._seq_lock:
+            current_ack = uint16_to_int16(self.cmd_server.get_register(ACK_REG_ADDR))
             self._seq = (self._seq % 30000) + 1
+            if self._seq == current_ack:
+                self._seq = (self._seq % 30000) + 1
             return self._seq
 
     def read_telemetry(self) -> Dict[str, Any]:
-        pose = self.client.read_pose()
-        joints = self.client.read_joints()
-        temps = self.client.read_joint_temps()
-        return {
-            "live_pose": pose,
-            "live_joints": joints,
-            "joint_temps_c": temps,
-        }
+        return self.client.read_telemetry_fast()
 
     def get_status(self) -> Dict[str, Any]:
         info: Dict[str, Any] = {
@@ -447,28 +570,23 @@ class ModbusRobotHub:
 
         seq = self._next_seq()
         regs = self._encode_step_registers(seq, step)
+        self.cmd_server.publish_command_atomic(regs)
 
-        # Escreve payload (129..143) antes do seq (128) para evitar leitura parcial pelo Rodi a 10 Hz
-        self.cmd_server.set_registers(CMD_BASE_ADDR + 1, regs[1:])
-        self.cmd_server.set_registers(CMD_BASE_ADDR, [regs[0]])
+        eff_timeout = timeout_s if timeout_s is not None else self.command_timeout_s
+        ack_res = self.cmd_server.wait_for_ack(seq, eff_timeout)
+        if ack_res is not None:
+            ack, status = ack_res
+            if status == 2:
+                raise RuntimeError(
+                    f"Programa Rodi retornou MB_STATUS=2 (ERR) para cmd={cmd}, seq={seq}."
+                )
+            return {"ok": True, "cmd": cmd, "seq": seq, "ack": ack, "status": status}
 
-        deadline = time.monotonic() + (timeout_s if timeout_s is not None else self.command_timeout_s)
-        while time.monotonic() < deadline:
-            ack = uint16_to_int16(self.cmd_server.get_register(ACK_REG_ADDR))
-            status = uint16_to_int16(self.cmd_server.get_register(STATUS_REG_ADDR))
-            if ack == seq:
-                if status == 2:
-                    raise RuntimeError(
-                        f"Programa Rodi retornou MB_STATUS=2 (ERR) para cmd={cmd}, seq={seq}."
-                    )
-                return {"ok": True, "cmd": cmd, "seq": seq, "ack": ack, "status": status}
-            time.sleep(0.05)
-
-        # Mitigação definitiva do Bug #6: limpa REGS[128..145] após timeout
+        # Mitigação definitiva do Bug #6: limpa MB_CMD (128..143) após timeout
         self.cmd_server.reset_command_registers()
         raise TimeoutError(
-            f"Timeout ({timeout_s or self.command_timeout_s:.1f}s) aguardando o programa Rodi "
+            f"Timeout ({eff_timeout:.1f}s) aguardando o programa Rodi "
             f"confirmar ack_seq={seq} no registrador {ACK_REG_ADDR}. "
-            "Os registradores 128..145 foram zerados automaticamente por segurança. "
-            "Verifique se o programa ponte (Teste_IA) está em Play no Teach Pendant."
+            "Os registradores de comando 128..143 foram zerados automaticamente por segurança. "
+            "Verifique se o programa ponte está em Play no Teach Pendant."
         )

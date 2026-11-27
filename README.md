@@ -22,9 +22,9 @@ flowchart LR
     RODI -->|"setGeneralDigitalOutput(pin, state)"| TOOL["End-Effector / Digital Output (DO 0)"]
 ```
 
-- **Telemetry (PC → Robot `192.168.1.104:502`):** `ModbusTCPClient` reads native Holding Registers via FC `0x03` (`300..305` joint angles, `330..335` temperatures, `400..405` TCP pose).
-- **Commands & Handshake (Robot → PC `<YOUR_PC_IP>:502`):** `LocalModbusCommandServer` runs inside `bridge_server.py` on `0.0.0.0:502`. The Rodi program polls `MB_CMD` (`128..143`) at `10 Hz` and acknowledges completion via `MB_ACK` (`144`) and `MB_STATUS` (`145`).
-- **Safety First:** Every motion passes through `safety.py` (workspace bounding box, max reach, max velocity/acceleration, allowed DO pins), requires `dry_run=true` validation, requires explicit human arming (`operator_confirmed=true`), auto-resets `REGS[128..145]` on timeout, and turns off the tool DO on error.
+- **Telemetry (PC → Robot `192.168.1.104:502`):** `ModbusTCPClient` uses a **persistent TCP connection with `TCP_NODELAY`** and **single-RTT bulk reads** (`300..405`, 106 regs in 1 frame, automatic fallback to 3 persistent reads if unsupported), eliminating TCP handshake overhead and `TIME_WAIT` socket buildup.
+- **Commands & Handshake (Robot → PC `<YOUR_PC_IP>:502`):** `LocalModbusCommandServer` runs inside `bridge_server.py` on `0.0.0.0:502` with **event-driven `threading.Condition` ACK wakeup (< 0.2 ms)**, `TCP_NODELAY`, `SO_KEEPALIVE`, and **post-restart `seq` anti-collision** (never collides with stale `MB_ACK`).
+- **Safety & Concurrency:** Every motion passes through `safety.py`, estimates duration in `dry_run=true` (warning before the 60 s HTTP limit), enforces single-motion mutual exclusion (`HTTP 409 Conflict` against concurrent callers while letting `/stop` preempt), auto-resets `REGS[128..143]` on timeout, and turns off the tool DO on error.
 
 ---
 

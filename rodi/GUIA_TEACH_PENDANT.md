@@ -33,8 +33,9 @@ Crie um programa (ex.: `Bridge_Modbus`) com exatamente esta estrutura:
 1. Um bloco **`loop`** configurado como **`Always apply`** (infinito).
 2. Dentro do `loop`, um bloco **`{/}` (`script` — `javascriptECMA 5`)** com o conteúdo de [`hcr14_modbus_bridge.js`](./hcr14_modbus_bridge.js).
    - *Dica:* é possível importar o `.js` via pendrive USB pelo botão **`File`** no editor `script`.
-3. Logo abaixo do bloco `{/}`, ainda dentro do `loop`, um bloco visual **`wait`** de **`0.05 s`** *(obrigatório — sem ele o Rodi dispara `[CODE 45201]`)*.
+3. Logo abaixo do bloco `{/}`, ainda dentro do `loop`, um bloco visual **`wait`** de **`0.05 s`** *(obrigatório — sem ele o Rodi dispara `[CODE 45201]`; após validar o funcionamento, você pode testar reduzir para `0.01 s`–`0.02 s` e verificar no dropdown `Update Frequency` do `MODBUS TCP` se o controlador aceita `> 10 Hz` para reduzir ainda mais o tempo entre waypoints)*.
 4. Ajuste o slider **`Speed`** na lateral esquerda para **`10%`** nos testes iniciais *(ele multiplica/escala a velocidade enviada pelo Python)*.
+5. **Dica de rede para menor latência:** se possível, conecte o notebook ao roteador via **cabo Ethernet** em vez de Wi-Fi 2.4 GHz (reduz jitter e RTT para `< 0.5 ms`).
 5. Suba `bridge_server.py` no notebook, confirme que os sinais Modbus ficaram **verdes (`Connected`)** e aperte **Play**.
 
 > **Nota sobre assinaturas ES5 verificadas no Rodi `v3.003`:**
