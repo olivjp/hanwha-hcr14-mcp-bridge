@@ -10,6 +10,10 @@ Otimizações implementadas:
   em < 0.2 ms ao receber MB_ACK via FC 0x06/0x10, eliminando o sleep fixo de 50 ms).
 - Proteção anti-colisão de cmd_seq após restart do bridge (sempre garante seq != current_ack).
 - Auto-reset de REGS[128..145] em caso de timeout (evita execução de comando fantasma).
+- ERR atômico no próprio ACK (MB_ACK = -seq): MB_ACK e MB_STATUS são escritos pelo Rodi em
+  transações separadas e sem ordem garantida, então STATUS sozinho pode estar desatualizado.
+- Protocolo v2 opcional MOVE_L_BATCH (cmd=6): até 16 poses por handshake via sinal MB_BATCH
+  (150..246), com tag == seq para casar MB_CMD e MB_BATCH lidos em transações distintas.
 """
 from __future__ import annotations
 
@@ -33,12 +37,20 @@ CMD_REG_COUNT = 16
 ACK_REG_ADDR = 144
 STATUS_REG_ADDR = 145
 
+# Protocolo v2 (opcional): lote de poses MOVE_L num único handshake.
+# Sinal extra no Teach Pendant -> MB_BATCH: Register Input | Address 150 | Quantity 97.
+# MB_BATCH[0] = tag (== seq do MB_CMD correspondente); MB_BATCH[1 + 6*i .. 6 + 6*i] = pose i (x10).
+BATCH_BASE_ADDR = 150
+BATCH_MAX_POSES = 16
+BATCH_REG_COUNT = 1 + 6 * BATCH_MAX_POSES  # 97 regs (150..246), cabe em 1 FC 0x04 (<= 125)
+
 CMD_CODES = {
     "MOVE_L": 1,
     "MOVE_ARC": 2,
     "MOVE_J": 3,
     "SET_DO": 4,
     "WAIT": 5,
+    "MOVE_L_BATCH": 6,
     "STOP": 99,
 }
 
@@ -288,35 +300,53 @@ class LocalModbusCommandServer:
             self._thread.join(timeout=2.0)
 
     def reset_command_registers(self) -> None:
-        """Zera 128..143 (mantendo MB_ACK atual para preservar anti-colisão de seq)."""
+        """Zera 128..143 e a tag de MB_BATCH (mantendo MB_ACK atual para preservar anti-colisão de seq)."""
         with self._ack_cond:
             for addr in range(CMD_BASE_ADDR, CMD_BASE_ADDR + CMD_REG_COUNT):
                 self._regs[addr] = 0
             self._regs[STATUS_REG_ADDR] = 0
+            self._regs[BATCH_BASE_ADDR] = 0
 
     def set_registers(self, start_addr: int, values: List[int]) -> None:
         with self._ack_cond:
             for offset, val in enumerate(values):
                 self._regs[start_addr + offset] = int(val) & 0xFFFF
 
-    def publish_command_atomic(self, regs: List[int]) -> None:
-        """Publica todos os 16 registradores de MB_CMD atomicamente sob o mesmo lock."""
+    def publish_command_atomic(self, regs: List[int], batch_regs: Optional[List[int]] = None) -> None:
+        """Publica MB_CMD (e opcionalmente MB_BATCH) sob o mesmo lock; seq (MB_CMD[0]) é escrito por último.
+
+        MB_BATCH é lido pelo Rodi num sinal separado (outra transação FC 0x04), então a
+        atomicidade entre os dois blocos é garantida pela tag MB_BATCH[0] == seq, não pelo lock.
+        """
         if len(regs) != CMD_REG_COUNT:
             raise ValueError(f"Esperados {CMD_REG_COUNT} registradores, recebidos {len(regs)}.")
+        if batch_regs is not None and len(batch_regs) > BATCH_REG_COUNT:
+            raise ValueError(f"MB_BATCH aceita no máximo {BATCH_REG_COUNT} registradores.")
         with self._ack_cond:
+            if batch_regs is not None:
+                for offset, val in enumerate(batch_regs):
+                    self._regs[BATCH_BASE_ADDR + offset] = int(val) & 0xFFFF
             for offset in range(1, CMD_REG_COUNT):
                 self._regs[CMD_BASE_ADDR + offset] = int(regs[offset]) & 0xFFFF
             self._regs[CMD_BASE_ADDR] = int(regs[0]) & 0xFFFF
 
     def wait_for_ack(self, expected_seq: int, timeout_s: float) -> Optional[tuple[int, int]]:
-        """Aguarda evento de escrita em MB_ACK == expected_seq sem busy-wait (acorda em < 0.2 ms)."""
+        """Aguarda MB_ACK == ±expected_seq sem busy-wait (acorda em < 0.2 ms). Retorna (ack, status).
+
+        MB_ACK e MB_STATUS são sinais separados no Rodi (2 escritas FC 0x06 independentes, em ordem
+        não garantida): se o ACK chegar antes, MB_STATUS ainda contém o valor do comando ANTERIOR e
+        um ERR seria lido como OK. Por isso o script Rodi sinaliza erro no próprio ACK
+        (MB_ACK = -seq): resultado e status chegam numa única escrita atômica.
+        MB_STATUS == 2 com ACK positivo continua tratado como ERR (compatível com o script antigo).
+        """
         deadline = time.monotonic() + timeout_s
         with self._ack_cond:
             while True:
                 ack = uint16_to_int16(self._regs.get(ACK_REG_ADDR, 0))
-                status = uint16_to_int16(self._regs.get(STATUS_REG_ADDR, 0))
                 if ack == expected_seq:
-                    return ack, status
+                    return ack, uint16_to_int16(self._regs.get(STATUS_REG_ADDR, 0))
+                if ack == -expected_seq:
+                    return ack, 2
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or self._stop_evt.is_set():
                     return None
@@ -460,10 +490,13 @@ class ModbusRobotHub:
         cmd_server_host: str = "0.0.0.0",
         cmd_server_port: int = 502,
         command_timeout_s: float = 30.0,
+        batch_max_poses: int = 0,
     ) -> None:
         self.client = ModbusTCPClient(robot_host, robot_port, unit_id=unit_id, timeout_s=3.0)
         self.cmd_server = LocalModbusCommandServer(cmd_server_host, cmd_server_port)
         self.command_timeout_s = float(command_timeout_s)
+        # 0/1 = protocolo v1 (1 pose por handshake); 2..16 = MOVE_L_BATCH (exige sinal MB_BATCH no Rodi)
+        self.batch_max_poses = max(0, min(int(batch_max_poses), BATCH_MAX_POSES))
         self._seq_lock = threading.Lock()
         # Inicia em faixa pseudo-aleatória (100..25000) para evitar colisão pós-restart do bridge
         self._seq = random.randint(100, 25000)
@@ -477,7 +510,8 @@ class ModbusRobotHub:
 
     def _next_seq(self) -> int:
         with self._seq_lock:
-            current_ack = uint16_to_int16(self.cmd_server.get_register(ACK_REG_ADDR))
+            # |ack|: um ERR anterior fica como MB_ACK = -seq e o script recusa seq == -ack
+            current_ack = abs(uint16_to_int16(self.cmd_server.get_register(ACK_REG_ADDR)))
             self._seq = (self._seq % 30000) + 1
             if self._seq == current_ack:
                 self._seq = (self._seq % 30000) + 1
@@ -491,6 +525,8 @@ class ModbusRobotHub:
             "transport": "modbus",
             "robot_endpoint": f"{self.client.host}:{self.client.port}",
             "command_server": self.cmd_server.status_snapshot(),
+            "protocol": "v2_batch" if self.batch_max_poses >= 2 else "v1_single",
+            "batch_max_poses": self.batch_max_poses,
         }
         try:
             telem = self.read_telemetry()
@@ -570,19 +606,70 @@ class ModbusRobotHub:
 
         seq = self._next_seq()
         regs = self._encode_step_registers(seq, step)
-        self.cmd_server.publish_command_atomic(regs)
+        return self._handshake(cmd, seq, regs, None, timeout_s)
+
+    def execute_batch(self, steps: List[Dict[str, Any]], timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        """Envia 2..BATCH_MAX_POSES passos MOVE_L com mesmos vel/acc/blend num único handshake (cmd=6).
+
+        O Rodi executa as poses em sequência com blend nas intermediárias e `precisely` na última,
+        sem voltar ao ciclo de sinais entre elas: elimina N-1 handshakes e a parada em cada waypoint.
+        """
+        n = len(steps)
+        if not (2 <= n <= BATCH_MAX_POSES):
+            raise ValueError(f"MOVE_L_BATCH exige 2..{BATCH_MAX_POSES} poses, recebidas {n}.")
+        first = steps[0]
+        vel = float(first["vel_mm_s"])
+        acc = float(first.get("acc_mm_s2", 500.0))
+        blend = float(first.get("blend_mm", 0.0))
+        for st in steps:
+            if str(st["cmd"]).upper() != "MOVE_L":
+                raise ValueError("MOVE_L_BATCH aceita apenas passos MOVE_L.")
+            if float(st["vel_mm_s"]) != vel or float(st.get("acc_mm_s2", 500.0)) != acc:
+                raise ValueError("Todos os passos de um MOVE_L_BATCH devem ter o mesmo vel_mm_s/acc_mm_s2.")
+
+        seq = self._next_seq()
+        regs = [0] * CMD_REG_COUNT
+        regs[0] = int16_to_uint16(seq)
+        regs[1] = int16_to_uint16(CMD_CODES["MOVE_L_BATCH"])
+        regs[2] = int16_to_uint16(n)
+        regs[8] = int16_to_uint16(round(vel))
+        regs[9] = int16_to_uint16(round(acc))
+        regs[10] = int16_to_uint16(round(blend * 10.0))
+        batch_regs = [int16_to_uint16(seq)]
+        for st in steps:
+            p = st["pose"]
+            batch_regs.extend(
+                int16_to_uint16(round(float(p[k]) * 10.0)) for k in ("x", "y", "z", "rx", "ry", "rz")
+            )
+        res = self._handshake("MOVE_L_BATCH", seq, regs, batch_regs, timeout_s)
+        res["batch_size"] = n
+        return res
+
+    def _handshake(
+        self,
+        cmd: str,
+        seq: int,
+        regs: List[int],
+        batch_regs: Optional[List[int]],
+        timeout_s: Optional[float],
+    ) -> Dict[str, Any]:
+        prev_ack = uint16_to_int16(self.cmd_server.get_register(ACK_REG_ADDR))
+        self.cmd_server.publish_command_atomic(regs, batch_regs)
 
         eff_timeout = timeout_s if timeout_s is not None else self.command_timeout_s
         ack_res = self.cmd_server.wait_for_ack(seq, eff_timeout)
         if ack_res is not None:
             ack, status = ack_res
-            if status == 2:
+            # STATUS=2 com ACK positivo logo após um ERR (-seq) é resíduo do comando anterior
+            # (ACK chegou antes do STATUS novo). Sem ERR anterior, vale como ERR do script legado.
+            stale_err = ack > 0 and status == 2 and prev_ack < 0
+            if ack < 0 or (status == 2 and not stale_err):
                 raise RuntimeError(
-                    f"Programa Rodi retornou MB_STATUS=2 (ERR) para cmd={cmd}, seq={seq}."
+                    f"Programa Rodi retornou ERR (MB_ACK={ack}, MB_STATUS={status}) para cmd={cmd}, seq={seq}."
                 )
-            return {"ok": True, "cmd": cmd, "seq": seq, "ack": ack, "status": status}
+            return {"ok": True, "cmd": cmd, "seq": seq, "ack": ack, "status": 0 if stale_err else status}
 
-        # Mitigação definitiva do Bug #6: limpa MB_CMD (128..143) após timeout
+        # Mitigação definitiva do Bug #6: limpa MB_CMD (128..143) e a tag de MB_BATCH após timeout
         self.cmd_server.reset_command_registers()
         raise TimeoutError(
             f"Timeout ({eff_timeout:.1f}s) aguardando o programa Rodi "

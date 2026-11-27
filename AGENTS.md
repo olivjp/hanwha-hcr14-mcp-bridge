@@ -11,7 +11,7 @@
    - Copy `bridge_settings.example.json` to `bridge_settings.json` (never commit `bridge_settings.json`, it is in `.gitignore`).
    - Generate a random local `auth_token` (e.g., 32 hex chars) and write it into `bridge_settings.json`.
    - Ask the user for their robot IP if different from the default `192.168.1.104`.
-3. **Run the offline E2E test suite (must pass 7/7):**
+3. **Run the offline E2E test suite (must pass 16/16):**
    ```bash
    python -m unittest -v tests/test_bridge_and_mcp.py
    ```
@@ -29,7 +29,7 @@
    - On Linux: allow TCP `502` in `ufw`/`iptables` and grant `cap_net_bind_service` to Python (or run with `sudo`).
 6. **Instruct the User on the Teach Pendant (One-Time per PC IP):**
    - Detect the user's LAN/Wi-Fi IP on the robot subnet (e.g. `192.168.1.XXX`).
-   - Tell the user to set that IP in Teach Pendant **`Device Setting → MODBUS TCP → Edit Device`** (`Slave ID = 1`), verify `MB_CMD` (`128`, qty `16`), `MB_ACK` (`144`, qty `1`), `MB_STATUS` (`145`, qty `1`), reboot Rodi if any I/O signal was added/changed, load `rodi/hcr14_modbus_bridge.js` inside a `loop (Always apply)` + `wait 0.05 s`, set **`Speed = 10%`**, and press **Play**.
+   - Tell the user to set that IP in Teach Pendant **`Device Setting → MODBUS TCP → Edit Device`** (`Slave ID = 1`), verify `MB_CMD` (`128`, qty `16`), `MB_ACK` (`144`, qty `1`), `MB_STATUS` (`145`, qty `1`), (optional protocol v2: `MB_BATCH` (`150`, qty `97`) + `modbus_batch_max_poses: 16`), reboot Rodi if any I/O signal was added/changed, load `rodi/hcr14_modbus_bridge.js` inside a `loop (Always apply)` + `wait 0.05 s`, set **`Speed = 10%`**, and press **Play**.
 7. **Start the Bridge & Verify Connectivity:**
    ```bash
    python bridge_server.py --config bridge_settings.json
