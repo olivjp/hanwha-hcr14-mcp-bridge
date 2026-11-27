@@ -68,11 +68,27 @@ Full guide in [`rodi/GUIA_TEACH_PENDANT.md`](./rodi/GUIA_TEACH_PENDANT.md). Summ
    - `MB_CMD`: `Register Input`, Address `128`, Quantity `16`
    - `MB_ACK`: `Register Output`, Address `144`, Quantity `1`
    - `MB_STATUS`: `Register Output`, Address `145`, Quantity `1`
+   - *(optional, protocol v2)* `MB_BATCH`: `Register Input`, Address `150`, Quantity `97`
 4. **CRITICAL (Rodi v3.003):** If you created or modified any `MODBUS I/O` signal, **reboot the controller/Rodi** (prevents `[CODE 45100] ReferenceError`).
 5. In **`Programming`**, create a `loop` (`Always apply`) containing:
    - A `{/}` (`script`) block with [`rodi/hcr14_modbus_bridge.js`](./rodi/hcr14_modbus_bridge.js)
    - A visual **`wait` (`0.05 s`)** block right below `{/}` inside the loop *(mandatory — prevents `[CODE 45201]`)*.
 6. Set Teach Pendant **`Speed`** slider to **`10%`** and press **Play**.
+
+---
+
+## Performance: Handshake Latency & Batch Protocol (v2)
+
+Telemetry reads are cheap (1 RTT, sub-millisecond on LAN). The real bottleneck is the **per-command handshake**: each `MOVE_L` waits for a full Rodi signal cycle in each direction (~100 ms at `10 Hz` + `wait 0.05 s`), and the robot **stops at every waypoint**.
+
+| `bench/bench_handshake.py --points 100` (protocol overhead only) | v1 (1 pose/handshake) | v2 `MOVE_L_BATCH` (16 poses/handshake) |
+| :--- | :---: | :---: |
+| `10 Hz` + `wait 0.05 s` | `10.0 s` | `0.8 s` |
+| `50 Hz` + `wait 0.01 s` | `2.0 s` | `0.14 s` |
+
+- Enable with `"modbus_batch_max_poses": 16` **plus** the `MB_BATCH` signal on the Teach Pendant (see [`rodi/GUIA_TEACH_PENDANT.md`](./rodi/GUIA_TEACH_PENDANT.md#5-protocolo-v2--lote-de-poses-move_l_batch-opcional)). Default `0` keeps protocol v1.
+- `dry_run` returns `estimated_handshakes`, `execution_units` and trapezoidal-profile duration estimates at `speed_override_pct` (set it to the Teach Pendant `Speed` slider). Each batch is capped at `max_command_duration_s` (default `40 s`) so it never outlives the 60 s HTTP timeout.
+- Errors travel atomically in the ACK (`MB_ACK = -seq`), so a stale `MB_STATUS` can no longer turn an `ERR` into `OK` (or vice versa).
 
 ---
 
@@ -115,7 +131,8 @@ Full guide in [`rodi/GUIA_TEACH_PENDANT.md`](./rodi/GUIA_TEACH_PENDANT.md). Summ
 ├── safety.py                              # Physical & kinematic safety envelope validator
 ├── protocol.py                            # Pose6D & ASCII frames (Socket fallback & dry-run preview)
 ├── mcp_server.py                          # Stdio JSON-RPC 2.0 MCP server (11 hcr14_* tools)
-├── mock_hcr14_client.py                   # Offline Modbus & Socket simulators for zero-hardware testing
+├── mock_hcr14_client.py                   # Offline Modbus & Socket simulators (Rodi signal-cycle model)
+├── bench/bench_handshake.py               # Offline handshake latency benchmark (v1 vs v2 batch)
 ├── scan_telemetry.py                      # Read-only Modbus scanner for angles/velocities/currents/torques
 ├── bridge_settings.example.json           # Template configuration (copy to bridge_settings.json)
 ├── mcp_snippet.example.json               # Generic MCP client registration snippet

@@ -10,7 +10,7 @@ import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from modbus_transport import ModbusRobotHub
 from protocol import decode_response, encode_request, step_to_ascii_args
@@ -19,6 +19,38 @@ from safety import SafetyLimits, SafetyValidator, SafetyViolationError
 
 class MotionBusyError(RuntimeError):
     """Levantada quando já existe uma trajetória ou movimento físico em execução."""
+
+
+def _trapezoid_time_s(dist_mm: float, vel_mm_s: float, acc_mm_s2: float) -> float:
+    """Tempo de um movimento repouso->repouso com perfil trapezoidal de velocidade.
+
+    Rampa de aceleração + desaceleração consome v²/a de distância; se o segmento for mais
+    curto que isso, o perfil vira triangular e a velocidade de cruzeiro nunca é atingida.
+    """
+    if dist_mm <= 0.0:
+        return 0.0
+    vel = max(vel_mm_s, 1e-6)
+    if acc_mm_s2 <= 0.0:
+        return dist_mm / vel
+    ramp_mm = vel * vel / acc_mm_s2
+    if dist_mm >= ramp_mm:
+        return dist_mm / vel + vel / acc_mm_s2
+    return 2.0 * math.sqrt(dist_mm / acc_mm_s2)
+
+
+def _xyz(pose: Dict[str, Any]) -> Tuple[float, float, float]:
+    return (float(pose["x"]), float(pose["y"]), float(pose["z"]))
+
+
+def _batch_key(step: Dict[str, Any]) -> Optional[Tuple[float, float, float]]:
+    """(vel, acc, blend) de um MOVE_L, ou None para qualquer outro comando."""
+    if str(step.get("cmd", "")).upper() != "MOVE_L":
+        return None
+    return (
+        float(step["vel_mm_s"]),
+        float(step.get("acc_mm_s2", 500.0)),
+        float(step.get("blend_mm", 0.0)),
+    )
 
 
 class RobotSocketHub:
@@ -127,6 +159,20 @@ class RobotSocketHub:
             return {"ok": True, "cmd": cmd, "req_id": req_id, "payload": payload}
 
 
+def _end_xyz(
+    step: Dict[str, Any], prev: Optional[Tuple[float, float, float]]
+) -> Optional[Tuple[float, float, float]]:
+    """Posição cartesiana do TCP após o passo (None quando desconhecida, ex.: MOVE_J)."""
+    cmd = str(step.get("cmd", "")).upper()
+    if cmd == "MOVE_L":
+        return _xyz(step["pose"])
+    if cmd == "MOVE_ARC":
+        return _xyz(step["end_pose"])
+    if cmd == "MOVE_J":
+        return None
+    return prev
+
+
 class BridgeController:
     """Camada de estado, segurança, failsafe da Makita e auditoria JSONL."""
 
@@ -140,6 +186,16 @@ class BridgeController:
         self._motion_lock = threading.Lock()
         self.audit_log_path = Path(settings.get("audit_log_path", "logs/bridge_audit.jsonl"))
         self.audit_log_path.parent.mkdir(parents=True, exist_ok=True)
+        # Tempo morto médio por handshake (publica MB_CMD -> Rodi lê -> executa -> MB_ACK volta).
+        # 0.15 s ~ sinais a 10 Hz + `wait 0.05 s` (bench/bench_handshake.py mede ~0.105 s no mock).
+        self.handshake_overhead_s = float(settings.get("handshake_overhead_s", 0.15))
+        # Slider `Speed` do Teach Pendant (%): escala estimativas e timeouts por comando.
+        self.speed_override_pct = min(100.0, max(1.0, float(settings.get("speed_override_pct", 10.0))))
+        # Teto de duração de um MOVE_L_BATCH no Speed configurado (abaixo do timeout HTTP de 60 s).
+        self.max_command_duration_s = float(settings.get("max_command_duration_s", 40.0))
+        # Estado da pistola atravessa chamadas HTTP: lotes do cliente não perdem o failsafe.
+        self._makita_on = False
+        self._last_xyz: Optional[Tuple[float, float, float]] = None
 
         transport = str(settings.get("transport", "modbus")).lower()
         if transport == "modbus":
@@ -150,6 +206,7 @@ class BridgeController:
                 cmd_server_host=str(settings.get("modbus_command_server_host", "0.0.0.0")),
                 cmd_server_port=int(settings.get("modbus_command_server_port", 502)),
                 command_timeout_s=float(settings.get("socket_timeout_s", 30.0)),
+                batch_max_poses=int(settings.get("modbus_batch_max_poses", 0)),
             )
         elif transport == "socket":
             self.hub = RobotSocketHub(
@@ -178,12 +235,20 @@ class BridgeController:
 
     def get_status(self) -> Dict[str, Any]:
         hub_status = self.hub.get_status()
+        self._remember_live_pose(hub_status)
         return {
             "ok": True,
             "armed": self.armed,
+            "makita_on": self._makita_on,
+            "speed_override_pct": self.speed_override_pct,
             "safety_limits": self.limits.to_dict(),
             **hub_status,
         }
+
+    def _remember_live_pose(self, telem: Dict[str, Any]) -> None:
+        pose = telem.get("live_pose")
+        if isinstance(pose, dict) and all(k in pose for k in ("x", "y", "z")):
+            self._last_xyz = (float(pose["x"]), float(pose["y"]), float(pose["z"]))
 
     def set_armed(self, armed: bool, operator_confirmed: bool = False) -> Dict[str, Any]:
         if armed and not operator_confirmed:
@@ -205,63 +270,169 @@ class BridgeController:
                 {"cmd": "SET_DO", "pin": self.limits.makita_do_pin, "state": False},
                 timeout_s=5.0,
             )
+            self._makita_on = False
         except Exception as exc:
             errors.append(f"MAKITA_OFF: {exc}")
         self.armed = False
         self.audit("emergency_stop", errors=errors)
         return {"ok": len(errors) == 0, "armed": False, "errors": errors}
 
-    def _estimate_duration_s(self, steps: List[Dict[str, Any]]) -> float:
-        """Estima duração mínima da trajetória (a Speed=100%) + overhead de handshake 10 Hz."""
-        total = 0.0
-        prev_xyz: Optional[tuple[float, float, float]] = None
-        for st in steps:
-            cmd = str(st.get("cmd", "")).upper()
-            if cmd == "WAIT":
-                total += float(st.get("seconds", 0.0))
-            elif cmd == "MOVE_L":
-                p = st["pose"]
-                cur = (float(p["x"]), float(p["y"]), float(p["z"]))
-                vel = max(float(st.get("vel_mm_s", 50.0)), 1.0)
-                if prev_xyz is not None:
-                    total += math.dist(prev_xyz, cur) / vel
-                total += 0.15  # overhead médio de handshake Modbus 10 Hz
-                prev_xyz = cur
-            elif cmd == "MOVE_ARC":
-                p = st["end_pose"]
-                v = st["via_pose"]
-                vel = max(float(st.get("vel_mm_s", 50.0)), 1.0)
-                p_xyz = (float(p["x"]), float(p["y"]), float(p["z"]))
-                v_xyz = (float(v["x"]), float(v["y"]), float(v["z"]))
-                if prev_xyz is not None:
-                    total += (math.dist(prev_xyz, v_xyz) + math.dist(v_xyz, p_xyz)) / vel
-                total += 0.15
-                prev_xyz = p_xyz
-            elif cmd in ("MOVE_J", "SET_DO", "STOP"):
-                total += 0.20
-        return round(total, 2)
+    # ------------------------------------------------------------------ planejamento
+    def _plan_units(
+        self,
+        steps: List[Dict[str, Any]],
+        start_xyz: Optional[Tuple[float, float, float]] = None,
+    ) -> List[Tuple[int, int]]:
+        """Agrupa passos em unidades de execução [ini, fim) — cada unidade custa 1 handshake.
 
+        Com `modbus_batch_max_poses >= 2`, MOVE_L consecutivos com blend > 0 e mesmos
+        vel/acc/blend viram um MOVE_L_BATCH. Um MOVE_L com blend 0 (parada precisa) só pode
+        fechar um lote; qualquer outro comando quebra o lote. Um lote também fecha antes de a
+        duração estimada no Speed configurado passar de `max_command_duration_s`.
+        """
+        max_n = int(getattr(self.hub, "batch_max_poses", 0))
+        # Orçamento de movimento a Speed=100% equivalente ao teto no Speed configurado
+        budget_s = self.max_command_duration_s * self.speed_override_pct / 100.0
+        units: List[Tuple[int, int]] = []
+        i, n = 0, len(steps)
+        prev = start_xyz
+        while i < n:
+            j = i + 1
+            key = _batch_key(steps[i])
+            if max_n >= 2 and key is not None and key[2] > 0.0:
+                vel, acc, blend = key
+                length = math.dist(prev, _xyz(steps[i]["pose"])) if prev is not None else 0.0
+                while j < n and (j - i) < max_n:
+                    kj = _batch_key(steps[j])
+                    if kj is None or kj[:2] != key[:2]:
+                        break
+                    grown = length + math.dist(_xyz(steps[j - 1]["pose"]), _xyz(steps[j]["pose"]))
+                    if _trapezoid_time_s(grown, vel, acc) > budget_s:
+                        break
+                    if kj[2] == blend:
+                        length = grown
+                        j += 1
+                        continue
+                    if kj[2] == 0.0:
+                        j += 1  # parada precisa fecha o lote
+                    break
+            units.append((i, j))
+            prev = _end_xyz(steps[j - 1], prev)
+            i = j
+        return units
+
+    def _estimate_units(
+        self,
+        steps: List[Dict[str, Any]],
+        units: List[Tuple[int, int]],
+        start_xyz: Optional[Tuple[float, float, float]],
+    ) -> List[Dict[str, Any]]:
+        """Estimativa por unidade (a Speed=100%): movimento com perfil trapezoidal + handshake.
+
+        v1: o robô para em cada waypoint (o próximo comando chega ~1 ciclo depois), então cada
+        MOVE_L é um trapézio repouso->repouso. Lote: um único perfil sobre o comprimento total.
+        Primeiro movimento sem pose conhecida: distância desconhecida (conta só o handshake).
+        """
+        prev = start_xyz
+        out: List[Dict[str, Any]] = []
+        for a, b in units:
+            st = steps[a]
+            cmd = str(st.get("cmd", "")).upper()
+            motion_s = 0.0
+            wait_s = 0.0
+            handshake = cmd not in ("WAIT", "GET_POSE")
+            if cmd == "WAIT":
+                wait_s = float(st.get("seconds", 0.0))
+            elif cmd == "MOVE_L":
+                length = 0.0
+                for k in range(a, b):
+                    p = steps[k]["pose"]
+                    cur = (float(p["x"]), float(p["y"]), float(p["z"]))
+                    if prev is not None:
+                        length += math.dist(prev, cur)
+                    prev = cur
+                motion_s = _trapezoid_time_s(
+                    length, float(st["vel_mm_s"]), float(st.get("acc_mm_s2", 500.0))
+                )
+            elif cmd == "MOVE_ARC":
+                p, v = st["end_pose"], st["via_pose"]
+                end = (float(p["x"]), float(p["y"]), float(p["z"]))
+                via = (float(v["x"]), float(v["y"]), float(v["z"]))
+                length = (math.dist(prev, via) if prev is not None else 0.0) + math.dist(via, end)
+                motion_s = _trapezoid_time_s(
+                    length, float(st["vel_mm_s"]), float(st.get("acc_mm_s2", 500.0))
+                )
+                prev = end
+            elif cmd == "MOVE_J":
+                prev = None  # pose cartesiana final desconhecida sem cinemática direta
+            out.append(
+                {
+                    "steps": [a, b - 1],
+                    "cmd": "MOVE_L_BATCH" if b - a >= 2 else cmd,
+                    "motion_s": motion_s,
+                    "wait_s": wait_s,
+                    "handshake": handshake,
+                    "end_xyz": prev,
+                }
+            )
+        return out
+
+    def _unit_total_s(self, est: Dict[str, Any], speed_pct: float) -> float:
+        overhead = self.handshake_overhead_s if est["handshake"] else 0.0
+        return est["motion_s"] * 100.0 / speed_pct + est["wait_s"] + overhead
+
+    def _plan_summary(self, steps: List[Dict[str, Any]]) -> Dict[str, Any]:
+        units = self._plan_units(steps, self._last_xyz)
+        ests = self._estimate_units(steps, units, self._last_xyz)
+        total_100 = sum(self._unit_total_s(e, 100.0) for e in ests)
+        total_ovr = sum(self._unit_total_s(e, self.speed_override_pct) for e in ests)
+        return {
+            "protocol": "v2_batch" if int(getattr(self.hub, "batch_max_poses", 0)) >= 2 else "v1_single",
+            "estimated_handshakes": sum(1 for e in ests if e["handshake"]),
+            "estimated_duration_s_at_100pct": round(total_100, 2),
+            "speed_override_pct": self.speed_override_pct,
+            "estimated_duration_s_at_speed_override": round(total_ovr, 2),
+            "execution_units": [
+                {
+                    "steps": e["steps"],
+                    "cmd": e["cmd"],
+                    "estimated_s_at_speed_override": round(self._unit_total_s(e, self.speed_override_pct), 3),
+                }
+                for e in ests
+            ],
+        }
+
+    def _base_timeout_s(self) -> float:
+        return float(getattr(self.hub, "command_timeout_s", getattr(self.hub, "timeout_s", 30.0)))
+
+    def _is_makita(self, step: Dict[str, Any]) -> bool:
+        return (
+            str(step.get("cmd", "")).upper() == "SET_DO"
+            and int(step.get("pin", -1)) == self.limits.makita_do_pin
+        )
+
+    # ------------------------------------------------------------------ execução
     def run_steps(self, steps: List[Dict[str, Any]], dry_run: bool = True) -> Dict[str, Any]:
         self.validator.validate_trajectory(steps)
-        ascii_preview = [
-            encode_request(str(i + 1), *step_to_ascii_args(st)).strip()
-            for i, st in enumerate(steps)
-        ]
 
         if dry_run:
-            est_s = self._estimate_duration_s(steps)
-            self.audit("dry_run_trajectory", steps=len(steps))
+            plan = self._plan_summary(steps)
+            self.audit("dry_run_trajectory", steps=len(steps), handshakes=plan["estimated_handshakes"])
             resp: Dict[str, Any] = {
                 "ok": True,
                 "dry_run": True,
                 "steps_validated": len(steps),
-                "estimated_duration_s_at_100pct": est_s,
-                "preview": ascii_preview,
+                **plan,
+                "preview": [
+                    encode_request(str(i + 1), *step_to_ascii_args(st)).strip()
+                    for i, st in enumerate(steps)
+                ],
             }
+            est_s = plan["estimated_duration_s_at_speed_override"]
             if est_s > 45.0:
                 resp["timeout_warning"] = (
-                    f"Duração estimada ({est_s}s a Speed=100%) próxima ou acima do limite HTTP de 60s. "
-                    "Divida em lotes menores (e lembre que Speed=10% no Teach Pendant multiplica o tempo por ~10x)."
+                    f"Duração estimada ({est_s}s a Speed={self.speed_override_pct:g}%) próxima ou acima "
+                    "do limite HTTP de 60s. Divida em lotes menores usando execution_units como fronteira."
                 )
             return resp
 
@@ -272,7 +443,11 @@ class BridgeController:
             )
 
         if only_read:
-            results = [{"step_index": idx, **self.hub.execute_step(step)} for idx, step in enumerate(steps)]
+            results = []
+            for idx, step in enumerate(steps):
+                res = self.hub.execute_step(step)
+                self._remember_live_pose(res)
+                results.append({"step_index": idx, **res})
             return {"ok": True, "dry_run": False, "steps_executed": len(steps), "results": results}
 
         if not self._motion_lock.acquire(blocking=False):
@@ -281,26 +456,43 @@ class BridgeController:
             )
 
         results: List[Dict[str, Any]] = []
-        makita_on = False
+        units = self._plan_units(steps, self._last_xyz)
+        ests = self._estimate_units(steps, units, self._last_xyz)
         try:
-            for idx, step in enumerate(steps):
-                res = self.hub.execute_step(step)
-                results.append({"step_index": idx, **res})
-                if (
-                    str(step.get("cmd", "")).upper() == "SET_DO"
-                    and int(step.get("pin", -1)) == self.limits.makita_do_pin
-                ):
-                    makita_on = bool(step.get("state"))
-            self.audit("execute_trajectory_ok", steps=len(steps))
+            for (a, b), est in zip(units, ests):
+                # Timeout escala com a duração esperada do movimento no Speed configurado
+                timeout_s: Optional[float] = None
+                if est["motion_s"] > 0.0:
+                    timeout_s = self._base_timeout_s() + est["motion_s"] * 100.0 / self.speed_override_pct
+                if b - a >= 2:
+                    res = self.hub.execute_batch(steps[a:b], timeout_s=timeout_s)
+                    for k in range(a, b):
+                        results.append(
+                            {"step_index": k, "ok": True, "cmd": "MOVE_L", "seq": res["seq"], "batch_size": b - a}
+                        )
+                else:
+                    step = steps[a]
+                    if self._is_makita(step) and bool(step.get("state")):
+                        self._makita_on = True  # marca antes: ACK perdido não pode esconder a pistola ligada
+                    res = self.hub.execute_step(step, timeout_s=timeout_s)
+                    results.append({"step_index": a, **res})
+                    if self._is_makita(step) and not bool(step.get("state")):
+                        self._makita_on = False
+                    elif str(step.get("cmd", "")).upper() == "STOP" and self.limits.makita_do_pin == 0:
+                        self._makita_on = False  # STOP do script Rodi desliga DO 0
+                self._last_xyz = est["end_xyz"]
+            self.audit("execute_trajectory_ok", steps=len(steps), handshakes=sum(e["handshake"] for e in ests))
             return {"ok": True, "dry_run": False, "steps_executed": len(steps), "results": results}
         except Exception as exc:
+            self._last_xyz = None  # pose real incerta após falha
             failsafe_ok = False
-            if makita_on:
+            if self._makita_on:
                 try:
                     self.hub.execute_step(
                         {"cmd": "SET_DO", "pin": self.limits.makita_do_pin, "state": False},
                         timeout_s=5.0,
                     )
+                    self._makita_on = False
                     failsafe_ok = True
                 except Exception:
                     failsafe_ok = False

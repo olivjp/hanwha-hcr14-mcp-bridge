@@ -17,12 +17,15 @@ BRIDGE_DIR = Path(__file__).resolve().parent.parent
 if str(BRIDGE_DIR) not in sys.path:
     sys.path.insert(0, str(BRIDGE_DIR))
 
-from bridge_server import BridgeController, MotionBusyError, make_http_server  # noqa: E402
+from bridge_server import BridgeController, MotionBusyError, _trapezoid_time_s, make_http_server  # noqa: E402
 from mock_hcr14_client import MockModbusHCR14, MockSocketRobot  # noqa: E402
 from modbus_transport import (  # noqa: E402
     ACK_REG_ADDR,
+    BATCH_BASE_ADDR,
     CMD_BASE_ADDR,
+    STATUS_REG_ADDR,
     LocalModbusCommandServer,
+    ModbusRobotHub,
     ModbusTCPClient,
     int16_to_uint16,
     uint16_to_int16,
@@ -402,6 +405,164 @@ class TestSocketTransportFallback(unittest.TestCase):
             finally:
                 mock_sock.stop()
                 ctrl.stop()
+
+
+def _modbus_settings(tmpdir: str, **extra) -> dict:
+    settings = {
+        "transport": "modbus",
+        "modbus_host": "127.0.0.1",
+        "modbus_command_server_host": "127.0.0.1",
+        "modbus_command_server_port": 0,
+        "auth_token": "tok",
+        "socket_timeout_s": 3.0,
+        "audit_log_path": str(Path(tmpdir) / "audit.jsonl"),
+        "safety": {"z_min_mm": -20.0, "allowed_do_pins": [0], "makita_do_pin": 0},
+    }
+    settings.update(extra)
+    return settings
+
+
+def _seal_moves(n: int, blend: float = 1.0) -> list:
+    return [
+        {
+            "cmd": "MOVE_L",
+            "pose": {"x": 300.0 + 5.0 * i, "y": 200.0, "z": -13.7, "rx": 180.0, "ry": 0.0, "rz": 0.0},
+            "vel_mm_s": 25.0,
+            "acc_mm_s2": 150.0,
+            "blend_mm": blend if i < n - 1 else 0.0,
+        }
+        for i in range(n)
+    ]
+
+
+class _MockedController:
+    """Context manager: BridgeController + MockModbusHCR14 ligados em portas dinâmicas."""
+
+    def __init__(self, tmpdir: str, **settings_extra) -> None:
+        self.ctrl = BridgeController(_modbus_settings(tmpdir, **settings_extra))
+        self.mock: MockModbusHCR14
+
+    def __enter__(self):
+        self.ctrl.start()
+        self.mock = MockModbusHCR14(self.ctrl.hub.cmd_server.bound_port)
+        self.mock.start()
+        self.ctrl.hub.client.port = self.mock.robot_port
+        time.sleep(0.15)
+        self.ctrl.set_armed(True, operator_confirmed=True)
+        return self.ctrl, self.mock
+
+    def __exit__(self, *exc) -> None:
+        self.mock.stop()
+        self.ctrl.stop()
+
+
+class TestBatchProtocolAndFailsafe(unittest.TestCase):
+    def test_batch_coalescing_e2e(self) -> None:
+        """20 MOVE_L entre SET_DO on/off viram 2 lotes (16 + 4): 4 handshakes em vez de 22."""
+        steps = [
+            {"cmd": "SET_DO", "pin": 0, "state": True},
+            *_seal_moves(20),
+            {"cmd": "SET_DO", "pin": 0, "state": False},
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with _MockedController(tmpdir, modbus_batch_max_poses=16) as (ctrl, mock):
+                plan = ctrl.run_steps(steps, dry_run=True)
+                self.assertEqual(plan["protocol"], "v2_batch")
+                self.assertEqual(plan["estimated_handshakes"], 4)
+                self.assertEqual(
+                    [u["steps"] for u in plan["execution_units"]],
+                    [[0, 0], [1, 16], [17, 20], [21, 21]],
+                )
+
+                res = ctrl.run_steps(steps, dry_run=False)
+                self.assertTrue(res["ok"])
+                self.assertEqual(len(res["results"]), len(steps))
+                self.assertEqual(mock.executed_cmds, [4, 6, 6, 4])
+                xs = [round(p[0], 1) for p in mock.executed_poses]
+                self.assertEqual(xs, [300.0 + 5.0 * i for i in range(20)])
+                self.assertAlmostEqual(mock.executed_poses[-1][2], -13.7, places=1)
+                self.assertFalse(mock.dos[0])
+                # Tag de MB_BATCH publicada == seq do último lote
+                self.assertEqual(
+                    uint16_to_int16(ctrl.hub.cmd_server.get_register(BATCH_BASE_ADDR)),
+                    res["results"][-2]["seq"],
+                )
+
+    def test_plan_units_breaks_on_precise_stop_and_param_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ctrl = BridgeController(_modbus_settings(tmpdir, modbus_batch_max_poses=16))
+            m = _seal_moves(6, blend=1.0)
+            m[2]["blend_mm"] = 0.0  # parada precisa fecha o lote nela
+            m[5]["vel_mm_s"] = 30.0  # mudança de velocidade quebra o lote
+            steps = [m[0], m[1], m[2], {"cmd": "WAIT", "seconds": 0.1}, m[3], m[4], m[5]]
+            self.assertEqual(ctrl._plan_units(steps), [(0, 3), (3, 4), (4, 6), (6, 7)])
+            # v1 (padrão): 1 unidade por passo
+            ctrl_v1 = BridgeController(_modbus_settings(tmpdir))
+            self.assertEqual(len(ctrl_v1._plan_units(steps)), len(steps))
+
+    def test_batch_capped_by_duration_at_speed_override(self) -> None:
+        """Speed=10% e teto de 10 s: orçamento de 1 s a 100% -> <= 20.8 mm por lote (5 poses de 5 mm)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ctrl = BridgeController(
+                _modbus_settings(tmpdir, modbus_batch_max_poses=16, speed_override_pct=10.0, max_command_duration_s=10.0)
+            )
+            units = ctrl._plan_units(_seal_moves(12))
+            self.assertEqual(units[0], (0, 5))
+            plan = ctrl.run_steps(_seal_moves(12), dry_run=True)
+            self.assertTrue(all(u["estimated_s_at_speed_override"] <= 10.0 + ctrl.handshake_overhead_s for u in plan["execution_units"]))
+
+    def test_err_travels_in_ack_even_with_stale_status(self) -> None:
+        """Rodi escreve MB_ACK antes de MB_STATUS: o ERR (ACK = -seq) não pode virar OK."""
+        srv = LocalModbusCommandServer("127.0.0.1", 0)
+        srv.start()
+        cli = ModbusTCPClient("127.0.0.1", srv.bound_port)
+        try:
+            srv.set_registers(STATUS_REG_ADDR, [0])  # STATUS=OK do comando anterior (desatualizado)
+
+            def rodi_writes() -> None:
+                time.sleep(0.03)
+                cli.write_single_register(ACK_REG_ADDR, int16_to_uint16(-4242))
+
+            t = threading.Thread(target=rodi_writes)
+            t.start()
+            self.assertEqual(srv.wait_for_ack(4242, timeout_s=2.0), (-4242, 2))
+            t.join()
+            # Próximo seq nunca reutiliza |ack|, senão o script recusaria (seq == -ack)
+            hub = ModbusRobotHub(cmd_server_host="127.0.0.1", cmd_server_port=0)
+            hub.cmd_server = srv
+            hub._seq = 4241
+            self.assertEqual(hub._next_seq(), 4243)
+        finally:
+            cli.close()
+            srv.stop()
+
+    def test_makita_failsafe_survives_split_http_batches(self) -> None:
+        """Pistola ligada no lote N e falha no lote N+1: o failsafe ainda desliga a Makita."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with _MockedController(tmpdir) as (ctrl, mock):
+                ctrl.run_steps([{"cmd": "SET_DO", "pin": 0, "state": True}], dry_run=False)
+                self.assertTrue(mock.dos[0])
+                self.assertTrue(ctrl.get_status()["makita_on"])
+                mock.fail_cmds = {1}  # próximo MOVE_L retorna MB_STATUS=2
+                with self.assertRaises(RuntimeError):
+                    ctrl.run_steps(_seal_moves(1), dry_run=False)
+                self.assertFalse(mock.dos[0])
+                self.assertFalse(ctrl.get_status()["makita_on"])
+
+    def test_trapezoid_estimator_and_batch_gain(self) -> None:
+        # Trapezoidal: 5 mm a 25 mm/s, 150 mm/s² -> d/v + v/a
+        self.assertAlmostEqual(_trapezoid_time_s(5.0, 25.0, 150.0), 5.0 / 25.0 + 25.0 / 150.0, places=6)
+        # Triangular: segmento menor que v²/a nunca atinge a velocidade de cruzeiro
+        self.assertAlmostEqual(_trapezoid_time_s(2.0, 25.0, 150.0), 2.0 * (2.0 / 150.0) ** 0.5, places=6)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            steps = _seal_moves(40)
+            v1 = BridgeController(_modbus_settings(tmpdir)).run_steps(steps, dry_run=True)
+            v2 = BridgeController(_modbus_settings(tmpdir, modbus_batch_max_poses=16)).run_steps(
+                steps, dry_run=True
+            )
+            self.assertEqual(v1["estimated_handshakes"], 40)
+            self.assertEqual(v2["estimated_handshakes"], 3)
+            self.assertLess(v2["estimated_duration_s_at_100pct"], v1["estimated_duration_s_at_100pct"] / 2)
 
 
 if __name__ == "__main__":
