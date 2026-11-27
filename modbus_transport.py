@@ -241,8 +241,10 @@ class ModbusTCPClient:
                     "joint_temps_c": temps,
                     "telemetry_mode": "single_rtt_bulk",
                 }
-            except ModbusError:
+            except (ModbusError, OSError, ConnectionError, TimeoutError):
+                # Fallback automático e permanente se o controlador rejeitar ou fechar socket em leitura contígua 300..405
                 self._bulk_telemetry_supported = False
+                self.close()
 
         return {
             "live_pose": self.read_pose(),

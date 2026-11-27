@@ -91,10 +91,13 @@ class TestModbusServerAndHybridE2E(unittest.TestCase):
         srv.start()
         try:
             cli = ModbusTCPClient("127.0.0.1", srv.bound_port, unit_id=1)
-            cli.write_multiple_registers(128, [778, 1, int16_to_uint16(-137)])
-            self.assertEqual(cli.read_int16_registers(128, 3, fc=0x04), [778, 1, -137])
-            cli.write_single_register(144, 778)
-            self.assertEqual(cli.read_int16_registers(144, 1, fc=0x03), [778])
+            try:
+                cli.write_multiple_registers(128, [778, 1, int16_to_uint16(-137)])
+                self.assertEqual(cli.read_int16_registers(128, 3, fc=0x04), [778, 1, -137])
+                cli.write_single_register(144, 778)
+                self.assertEqual(cli.read_int16_registers(144, 1, fc=0x03), [778])
+            finally:
+                cli.close()
         finally:
             srv.stop()
 
