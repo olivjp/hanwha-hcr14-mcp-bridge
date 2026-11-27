@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "hanwha-hcr14": {
+      "command": "python",
+      "args": [
+        "/ABSOLUTE/PATH/TO/hanwha-hcr14-mcp-bridge/mcp_server.py"
+      ],
+      "env": {
+        "HCR14_BRIDGE_URL": "http://127.0.0.1:8080",
+        "HCR14_AUTH_TOKEN": "SAME-TOKEN-AS-bridge_settings.json",
+        "HCR14_HTTP_TIMEOUT": "60.0",
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

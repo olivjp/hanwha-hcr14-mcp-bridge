@@ -1,0 +1,32 @@
+{
+  "transport": "modbus",
+  "bridge_http_host": "127.0.0.1",
+  "bridge_http_port": 8080,
+  "robot_socket_host": "127.0.0.1",
+  "robot_socket_port": 7001,
+  "modbus_host": "192.168.1.104",
+  "modbus_port": 502,
+  "modbus_unit_id": 1,
+  "modbus_command_server_host": "0.0.0.0",
+  "modbus_command_server_port": 502,
+  "auth_token": "REPLACE-WITH-RANDOM-LOCAL-TOKEN",
+  "socket_timeout_s": 30.0,
+  "armed_on_startup": false,
+  "audit_log_path": "./logs/bridge_audit.jsonl",
+  "safety": {
+    "x_min_mm": -800.0,
+    "x_max_mm": 800.0,
+    "y_min_mm": -800.0,
+    "y_max_mm": 800.0,
+    "z_min_mm": -20.0,
+    "z_max_mm": 900.0,
+    "max_reach_mm": 1400.0,
+    "max_linear_vel_mm_s": 250.0,
+    "max_linear_acc_mm_s2": 500.0,
+    "max_joint_vel_pct": 40.0,
+    "max_joint_acc_pct": 40.0,
+    "max_wait_s": 10.0,
+    "allowed_do_pins": [0],
+    "makita_do_pin": 0
+  }
+}

@@ -1,0 +1,14 @@
+# Local configuration containing auth token (never commit)
+bridge_settings.json
+config.json
+*.bak*
+
+# Runtime logs and caches
+logs/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,131 @@
+# Hanwha HCR-14 — MCP & Modbus TCP Hybrid Bridge
+
+> **Agent-First Repository:** Paste this repository URL into your AI coding assistant (**Antigravity, Claude Code, Cursor, Codex, etc.**) and ask it to *"set up the Hanwha HCR-14 bridge on my computer"*. It will follow [`AGENTS.md`](./AGENTS.md) to configure everything automatically.
+
+Zero-dependency (Python 3.10+ stdlib) bidirectional **Modbus TCP Hybrid Bridge**, **HTTP REST API**, **Safety Validator**, **Telemetry Scanner**, and **MCP Server (JSON-RPC 2.0)** validated live on a **Hanwha® HCR-14** collaborative robot running **`Rodi S/W v3.003.000.002` / `CLINK.v3.003.000.002`**.
+
+---
+
+## Why Hybrid Bidirectional Modbus TCP (Port 502)?
+
+Field testing on **Rodi `v3.003.000.002`** revealed two critical controller constraints:
+1. The built-in ES5 `script` editor does **not** expose native TCP Socket functions (`SocketOpen` / `SocketRead`).
+2. The Teach Pendant `MODBUS TCP` client **cannot connect to itself** (loopback `127.0.0.1` or its own LAN IP remains `Disconnected`).
+
+This bridge solves both by splitting **Port `502/TCP`** cleanly into two directions:
+
+```mermaid
+flowchart LR
+    AI["AI Agent (MCP) / Python Script / Terminal"] <-->|"MCP stdio or HTTP REST :8080 (Bearer Token)"| BR["bridge_server.py (Your PC)"]
+    BR -->|"Read Pose, Joints, Temps (Robot IP :502 FC 0x03)"| HCR["HCR-14 Native Modbus Server"]
+    RODI["HCR-14 MODBUS TCP Client (10 Hz loop)"] <-->|"Poll MB_CMD 128..143 (FC 0x04) / Write MB_ACK 144 & MB_STATUS 145 (FC 0x06)"| BR
+    RODI -->|"setGeneralDigitalOutput(pin, state)"| TOOL["End-Effector / Digital Output (DO 0)"]
+```
+
+- **Telemetry (PC → Robot `192.168.1.104:502`):** `ModbusTCPClient` reads native Holding Registers via FC `0x03` (`300..305` joint angles, `330..335` temperatures, `400..405` TCP pose).
+- **Commands & Handshake (Robot → PC `<YOUR_PC_IP>:502`):** `LocalModbusCommandServer` runs inside `bridge_server.py` on `0.0.0.0:502`. The Rodi program polls `MB_CMD` (`128..143`) at `10 Hz` and acknowledges completion via `MB_ACK` (`144`) and `MB_STATUS` (`145`).
+- **Safety First:** Every motion passes through `safety.py` (workspace bounding box, max reach, max velocity/acceleration, allowed DO pins), requires `dry_run=true` validation, requires explicit human arming (`operator_confirmed=true`), auto-resets `REGS[128..145]` on timeout, and turns off the tool DO on error.
+
+---
+
+## Quickstart for AI Agents (Automatic Setup)
+
+Give your AI assistant this link and say:
+> *"Clone this repo and follow `AGENTS.md` to set up the Hanwha HCR-14 bridge and MCP server on my machine."*
+
+Or run manually in 2 steps:
+
+### Windows (PowerShell)
+```powershell
+# 1. Generate local token, create bridge_settings.json, run offline E2E tests, and show MCP config
+.\setup_auto.ps1
+
+# 2. (Run ONCE as Administrator when connected to the robot network) Open Firewall port 502/TCP
+.\setup_auto.ps1 -ConfigureFirewall
+
+# 3. Start the bridge server (HTTP :8080 + Local Modbus Server :502)
+.\setup_auto.ps1 -StartBridge
+```
+
+### Linux / macOS
+```bash
+chmod +x setup_auto.sh
+./setup_auto.sh
+python3 bridge_server.py --config bridge_settings.json
+```
+*(On Linux, binding privileged port `502` requires `sudo` or `sudo setcap 'cap_net_bind_service=+ep' $(readlink -f $(which python3))`.)*
+
+---
+
+## Teach Pendant Setup (Once per PC IP)
+
+Full guide in [`rodi/GUIA_TEACH_PENDANT.md`](./rodi/GUIA_TEACH_PENDANT.md). Summary:
+1. Connect your PC to the robot network (default lab subnet `192.168.1.0/24`, robot at `192.168.1.104`).
+2. On the Teach Pendant: **`Device Setting` → `MODBUS TCP` → `Edit Device`**:
+   - **IP Address:** `<YOUR_PC_IP>` (port `502` is fixed automatically)
+   - **Slave ID:** `1`
+3. Ensure the 3 Modbus I/O signals exist (`10 Hz`):
+   - `MB_CMD`: `Register Input`, Address `128`, Quantity `16`
+   - `MB_ACK`: `Register Output`, Address `144`, Quantity `1`
+   - `MB_STATUS`: `Register Output`, Address `145`, Quantity `1`
+4. **CRITICAL (Rodi v3.003):** If you created or modified any `MODBUS I/O` signal, **reboot the controller/Rodi** (prevents `[CODE 45100] ReferenceError`).
+5. In **`Programming`**, create a `loop` (`Always apply`) containing:
+   - A `{/}` (`script`) block with [`rodi/hcr14_modbus_bridge.js`](./rodi/hcr14_modbus_bridge.js)
+   - A visual **`wait` (`0.05 s`)** block right below `{/}` inside the loop *(mandatory — prevents `[CODE 45201]`)*.
+6. Set Teach Pendant **`Speed`** slider to **`10%`** and press **Play**.
+
+---
+
+## MCP Tools Exposed (`hanwha-hcr14`)
+
+| Tool | Description |
+| :--- | :--- |
+| `hcr14_get_status` | Live connection, `robot_polling_active`, pose, joints, temps, safety limits |
+| `hcr14_get_pose` | Live Cartesian TCP pose (`X..Rz`), joint angles (`J1..J6`), temperatures |
+| `hcr14_arm_control` | Arm (`operator_confirmed=true`) or disarm physical motion |
+| `hcr14_move_linear` | Linear TCP motion `MOVE_L` (defaults to `dry_run=true`) |
+| `hcr14_move_arc` | Circular arc `MOVE_ARC` (requires full `hcr14_modbus_bridge.js`) |
+| `hcr14_move_joint` | Joint-space motion `MOVE_J` (6 joint angles in degrees) |
+| `hcr14_set_makita_gun` | Toggle allowed Digital Output (`DO`, default pin `0`) + optional wait |
+| `hcr14_run_sealing_trajectory` | Execute sequential steps with automatic DO failsafe on error |
+| `hcr14_set_tcp` | Blocked in Modbus mode (configure TCP on Teach Pendant) |
+| `hcr14_emergency_stop` | Send `STOP` (`cmd=99`), turn off DO 0, disarm immediately |
+| `hcr14_read_registers` | Read-only Modbus register inspector for diagnostics & telemetry discovery |
+
+---
+
+## Telemetry: Angles, Temperatures, Currents & Torques
+
+- **Validated live:** `300..305` = Joint angles `J1..J6` (`0.1°`), `330..335` = Joint temps (`°C`), `400..405` = TCP Pose (`0.1 mm` / `0.1°`).
+- **Discovering Motor Currents, Torques & Velocities:** Run the read-only scanner on the live robot:
+  ```bash
+  python scan_telemetry.py --host 192.168.1.104 --diff 5
+  ```
+  See [`docs/TELEMETRIA_CORRENTES_TORQUES.md`](./docs/TELEMETRIA_CORRENTES_TORQUES.md) for the complete candidate register table and experimental mapping protocol.
+
+---
+
+## Repository Structure
+
+```text
+├── README.md                              # Overview and quickstart
+├── AGENTS.md                              # Autonomous setup & safety protocol for AI agents
+├── bridge_server.py                       # HTTP REST (:8080) + Modbus/Socket orchestration + JSONL audit
+├── modbus_transport.py                    # ModbusTCPClient + LocalModbusCommandServer (:502) + ModbusRobotHub
+├── safety.py                              # Physical & kinematic safety envelope validator
+├── protocol.py                            # Pose6D & ASCII frames (Socket fallback & dry-run preview)
+├── mcp_server.py                          # Stdio JSON-RPC 2.0 MCP server (11 hcr14_* tools)
+├── mock_hcr14_client.py                   # Offline Modbus & Socket simulators for zero-hardware testing
+├── scan_telemetry.py                      # Read-only Modbus scanner for angles/velocities/currents/torques
+├── bridge_settings.example.json           # Template configuration (copy to bridge_settings.json)
+├── mcp_snippet.example.json               # Generic MCP client registration snippet
+├── setup_auto.ps1                         # Automatic Windows setup + Firewall + connectivity test
+├── setup_auto.sh                          # Automatic Linux/macOS setup + offline test runner
+├── rodi/
+│   ├── hcr14_modbus_bridge.js             # Validated ES5 script for Rodi v3.003.000.002
+│   └── GUIA_TEACH_PENDANT.md              # Step-by-step Teach Pendant setup & troubleshooting
+├── docs/
+│   └── TELEMETRIA_CORRENTES_TORQUES.md    # Guide to discovering joint current/torque Modbus registers
+└── tests/
+    └── test_bridge_and_mcp.py             # 7 automated E2E tests (Python stdlib unittest)
+```
