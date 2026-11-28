@@ -4,17 +4,25 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
+import secrets
 import socket
 import threading
 import time
+import webbrowser
 from datetime import datetime
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote
 
-from modbus_transport import ModbusRobotHub
+from geometry import compile_recipe, parse_geogebra_command
+from modbus_transport import ChannelBusyError, CommandAborted, ModbusRobotHub
 from protocol import decode_response, encode_request, step_to_ascii_args
 from safety import SafetyLimits, SafetyValidator, SafetyViolationError
+import cad_seams
+import vision_seams
 
 
 class MotionBusyError(RuntimeError):
@@ -130,9 +138,23 @@ class RobotSocketHub:
             "peer": peer,
         }
 
-    def execute_step(self, step: Dict[str, Any], timeout_s: Optional[float] = None) -> Dict[str, Any]:
+    def channel_busy(self) -> bool:
+        return self._io_lock.locked()
+
+    def execute_step(
+        self,
+        step: Dict[str, Any],
+        timeout_s: Optional[float] = None,
+        abort_event: Optional[threading.Event] = None,
+        lock_timeout_s: Optional[float] = None,
+    ) -> Dict[str, Any]:
         cmd, args = step_to_ascii_args(step)
-        with self._io_lock:
+        acquired = self._io_lock.acquire() if lock_timeout_s is None else self._io_lock.acquire(timeout=lock_timeout_s)
+        if not acquired:
+            raise ChannelBusyError(f"Canal Socket TCP ocupado (cmd={cmd}).")
+        try:
+            if abort_event is not None and abort_event.is_set():
+                raise CommandAborted(f"{cmd} não enviado: E-STOP/disarm ativo.")
             with self._lock:
                 conn = self._client_conn
             if conn is None:
@@ -157,6 +179,33 @@ class RobotSocketHub:
             if not ok:
                 raise RuntimeError(f"Erro do robô em {cmd}: {payload}")
             return {"ok": True, "cmd": cmd, "req_id": req_id, "payload": payload}
+        finally:
+            self._io_lock.release()
+
+
+def _circle_arc_length(
+    a: Tuple[float, float, float], b: Tuple[float, float, float], c: Tuple[float, float, float]
+) -> float:
+    """Comprimento do arco A->B->C pelo círculo que passa pelos 3 pontos (MOVE_ARC do Rodi).
+
+    Cai para a soma das cordas quando os pontos são (quase) colineares.
+    """
+    ab = [b[i] - a[i] for i in range(3)]
+    ac = [c[i] - a[i] for i in range(3)]
+    n = (ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0])
+    n2 = n[0] ** 2 + n[1] ** 2 + n[2] ** 2
+    chords = math.dist(a, b) + math.dist(b, c)
+    if n2 < 1e-9:
+        return chords
+    # R = |AB|·|BC|·|CA| / (2·|AB × AC|)
+    radius = math.dist(a, b) * math.dist(b, c) * math.dist(c, a) / (2.0 * math.sqrt(n2))
+
+    def _central(p: Tuple[float, float, float], q: Tuple[float, float, float]) -> float:
+        return 2.0 * math.asin(min(1.0, math.dist(p, q) / (2.0 * radius)))
+
+    # asin() devolve o arco menor de cada corda: exato quando cada metade (A->B, B->C) <= 180°,
+    # o que vale para o via no ponto médio que o geometry.py emite (varredura total < 360°).
+    return radius * (_central(a, b) + _central(b, c))
 
 
 def _end_xyz(
@@ -193,9 +242,23 @@ class BridgeController:
         self.speed_override_pct = min(100.0, max(1.0, float(settings.get("speed_override_pct", 10.0))))
         # Teto de duração de um MOVE_L_BATCH no Speed configurado (abaixo do timeout HTTP de 60 s).
         self.max_command_duration_s = float(settings.get("max_command_duration_s", 40.0))
+        # Teto opcional de latência da parada por software: um lote nunca dura mais que isto no
+        # Speed configurado (o Rodi só lê o próximo comando ao fim do lote). Ausente = mesmo teto acima.
+        stop_lat = settings.get("max_stop_latency_s")
+        if stop_lat is not None:
+            self.max_command_duration_s = min(self.max_command_duration_s, max(0.5, float(stop_lat)))
         # Estado da pistola atravessa chamadas HTTP: lotes do cliente não perdem o failsafe.
         self._makita_on = False
         self._last_xyz: Optional[Tuple[float, float, float]] = None
+        self.simulation = bool(settings.get("simulation", False))
+        self.recipes_dir = Path(settings.get("recipes_dir", Path(__file__).resolve().parent / "recipes"))
+        self.web_dir = Path(settings.get("web_dir", Path(__file__).resolve().parent / "web"))
+        self._job_lock = threading.Lock()
+        self._state_lock = threading.Lock()  # arm/disarm/E-STOP vs. aquisição do _motion_lock
+        self._scene_lock = threading.Lock()
+        self._active_scene: Optional[Dict[str, Any]] = None
+        self._active_job: Optional[Dict[str, Any]] = None
+        self._job_cancel = threading.Event()
 
         transport = str(settings.get("transport", "modbus")).lower()
         if transport == "modbus":
@@ -236,11 +299,19 @@ class BridgeController:
     def get_status(self) -> Dict[str, Any]:
         hub_status = self.hub.get_status()
         self._remember_live_pose(hub_status)
+        with self._job_lock:
+            job_copy = dict(self._active_job) if self._active_job else None
         return {
             "ok": True,
             "armed": self.armed,
+            "simulation": self.simulation,
+            "motion_busy": self._motion_lock.locked(),
+            "channel_busy": bool(getattr(self.hub, "channel_busy", lambda: False)()),
+            "software_stop_worst_latency_s": round(self._worst_stop_latency_s(), 1),
+            "active_job": job_copy,
             "makita_on": self._makita_on,
             "speed_override_pct": self.speed_override_pct,
+            "batch_max_poses": int(getattr(self.hub, "batch_max_poses", 0)),
             "safety_limits": self.limits.to_dict(),
             **hub_status,
         }
@@ -255,27 +326,96 @@ class BridgeController:
             raise SafetyViolationError(
                 "Para armar o robô é obrigatório operator_confirmed=true após confirmação humana."
             )
-        self.armed = bool(armed)
+        if armed:
+            with self._state_lock:
+                # Um worker parado por E-STOP pode ainda estar bloqueado no ACK de um lote em voo:
+                # rearmar agora (e limpar o cancelamento) faria ele seguir para as próximas unidades.
+                if self._motion_lock.locked():
+                    raise MotionBusyError(
+                        "Trajetória anterior ainda encerrando (lote em voo). Aguarde o robô parar e arme de novo."
+                    )
+                self._job_cancel.clear()
+                self.armed = True
+        else:
+            with self._state_lock:
+                self.armed = False
+                self._job_cancel.set()  # disarm também interrompe o job na próxima fronteira
         self.audit("arm_change", armed=self.armed, operator_confirmed=bool(operator_confirmed))
         return {"ok": True, "armed": self.armed}
 
+    def _send_makita_off_failsafe(self, lock_timeout_s: Optional[float]) -> bool:
+        """Desliga a Makita (DO) + STOP fora do fluxo do job. True se o Rodi confirmou."""
+        ok = True
+        for step in (
+            {"cmd": "SET_DO", "pin": self.limits.makita_do_pin, "state": False},
+            {"cmd": "STOP"},
+        ):
+            try:
+                self.hub.execute_step(step, timeout_s=5.0, lock_timeout_s=lock_timeout_s)
+                if step["cmd"] == "SET_DO":
+                    self._makita_on = False
+            except Exception:
+                ok = False
+                if step["cmd"] == "SET_DO":
+                    break  # canal ocupado/sem ACK: não insiste no STOP agora
+        return ok
+
     def emergency_stop(self) -> Dict[str, Any]:
-        errors: List[str] = []
-        try:
-            self.hub.execute_step({"cmd": "STOP"}, timeout_s=5.0)
-        except Exception as exc:
-            errors.append(f"STOP: {exc}")
-        try:
-            self.hub.execute_step(
-                {"cmd": "SET_DO", "pin": self.limits.makita_do_pin, "state": False},
-                timeout_s=5.0,
-            )
-            self._makita_on = False
-        except Exception as exc:
-            errors.append(f"MAKITA_OFF: {exc}")
-        self.armed = False
-        self.audit("emergency_stop", errors=errors)
-        return {"ok": len(errors) == 0, "armed": False, "errors": errors}
+        """Parada por software. NÃO substitui o E-STOP físico do Teach Pendant.
+
+        O Rodi lê uma única caixa de correio (MB_CMD) e fica bloqueado durante o movimento, então
+        nada publicado pela ponte interrompe um MOVE_L/MOVE_ARC/MOVE_L_BATCH já em execução.
+        O que esta rotina garante: (1) nenhuma nova unidade é publicada (cancelamento checado sob
+        o lock do canal), (2) desarme imediato, (3) Makita OFF assim que o canal liberar — sem
+        sobrescrever o comando em voo (o que antes podia apagar o próprio Makita OFF no timeout).
+        """
+        with self._state_lock:
+            self._job_cancel.set()
+            self.armed = False
+        with self._job_lock:
+            if self._active_job and self._active_job.get("state") == "running":
+                self._active_job["state"] = "stopping"
+        in_flight = bool(getattr(self.hub, "channel_busy", lambda: False)())
+        if not in_flight:
+            confirmed = self._send_makita_off_failsafe(lock_timeout_s=0.25)
+            pending = not confirmed
+        else:
+            confirmed = False
+            pending = True
+        if pending:
+            # Fallback: assim que o handshake em voo terminar, desliga a Makita (o worker também faz)
+            def _deferred() -> None:
+                # Segura o _motion_lock: nenhum job novo começa entre a liberação do canal e o OFF.
+                wait_s = self._base_timeout_s() + self._worst_stop_latency_s()
+                if not self._motion_lock.acquire(timeout=wait_s):
+                    self.audit("emergency_stop_deferred_failsafe", makita_off=False, error="motion_lock timeout")
+                    return
+                try:
+                    ok = self._send_makita_off_failsafe(lock_timeout_s=wait_s)
+                finally:
+                    self._motion_lock.release()
+                self.audit("emergency_stop_deferred_failsafe", makita_off=ok)
+
+            threading.Thread(target=_deferred, name="EStopFailsafe", daemon=True).start()
+        msg = (
+            "Parada registrada. Lote em voo no Rodi termina o movimento atual; Makita OFF será enviado "
+            f"assim que o canal liberar (até ~{self._worst_stop_latency_s():.0f} s). Para parada imediata use o E-STOP físico."
+            if pending
+            else "Parada registrada: Makita OFF confirmado e ponte desarmada."
+        )
+        self.audit("emergency_stop", in_flight=in_flight, makita_off_confirmed=confirmed)
+        return {
+            "ok": True,
+            "armed": False,
+            "makita_off_confirmed": confirmed,
+            "pending_failsafe": pending,
+            "message": msg,
+            "errors": [] if confirmed or pending else ["Makita OFF não confirmado"],
+        }
+
+    def _worst_stop_latency_s(self) -> float:
+        """Pior caso de espera até o canal liberar: o maior lote permitido no Speed atual + handshake."""
+        return self.max_command_duration_s + self.handshake_overhead_s
 
     # ------------------------------------------------------------------ planejamento
     def _plan_units(
@@ -358,7 +498,7 @@ class BridgeController:
                 p, v = st["end_pose"], st["via_pose"]
                 end = (float(p["x"]), float(p["y"]), float(p["z"]))
                 via = (float(v["x"]), float(v["y"]), float(v["z"]))
-                length = (math.dist(prev, via) if prev is not None else 0.0) + math.dist(via, end)
+                length = _circle_arc_length(prev, via, end) if prev is not None else math.dist(via, end)
                 motion_s = _trapezoid_time_s(
                     length, float(st["vel_mm_s"]), float(st.get("acc_mm_s2", 500.0))
                 )
@@ -437,11 +577,6 @@ class BridgeController:
             return resp
 
         only_read = all(str(st.get("cmd", "")).upper() == "GET_POSE" for st in steps)
-        if not only_read and not self.armed:
-            raise SafetyViolationError(
-                "Ponte desarmada (armed=false). Execute dry_run=true e arme com confirmação humana antes."
-            )
-
         if only_read:
             results = []
             for idx, step in enumerate(steps):
@@ -450,22 +585,44 @@ class BridgeController:
                 results.append({"step_index": idx, **res})
             return {"ok": True, "dry_run": False, "steps_executed": len(steps), "results": results}
 
-        if not self._motion_lock.acquire(blocking=False):
-            raise MotionBusyError(
-                "Já existe um movimento ou trajetória física em execução. Aguarde concluir ou acione /stop."
-            )
+        self._acquire_motion_lock()
+        try:
+            return self._execute_locked(steps)
+        finally:
+            self._motion_lock.release()
 
+    def _acquire_motion_lock(self) -> None:
+        """Adquire o _motion_lock (não bloqueante) junto com a checagem de armado — atômico vs. E-STOP."""
+        with self._state_lock:
+            if not self.armed:
+                raise SafetyViolationError(
+                    "Ponte desarmada (armed=false). Execute dry_run=true e arme com confirmação humana antes."
+                )
+            if not self._motion_lock.acquire(blocking=False):
+                raise MotionBusyError(
+                    "Já existe um movimento ou trajetória física em execução. Aguarde concluir ou acione /stop."
+                )
+
+    def _execute_locked(self, steps: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Executa passos físicos. Pré-condição: _motion_lock adquirido pelo chamador."""
         results: List[Dict[str, Any]] = []
         units = self._plan_units(steps, self._last_xyz)
         ests = self._estimate_units(steps, units, self._last_xyz)
+        cancel = self._job_cancel
         try:
-            for (a, b), est in zip(units, ests):
+            for u_idx, ((a, b), est) in enumerate(zip(units, ests)):
+                if cancel.is_set() or not self.armed:
+                    raise CommandAborted("Execução interrompida por E-STOP/disarm.")
+                with self._job_lock:
+                    if self._active_job and self._active_job.get("state") == "running":
+                        self._active_job["unit_index"] = u_idx + 1
+                        self._active_job["step_index"] = a + 1
                 # Timeout escala com a duração esperada do movimento no Speed configurado
                 timeout_s: Optional[float] = None
                 if est["motion_s"] > 0.0:
                     timeout_s = self._base_timeout_s() + est["motion_s"] * 100.0 / self.speed_override_pct
                 if b - a >= 2:
-                    res = self.hub.execute_batch(steps[a:b], timeout_s=timeout_s)
+                    res = self.hub.execute_batch(steps[a:b], timeout_s=timeout_s, abort_event=cancel)
                     for k in range(a, b):
                         results.append(
                             {"step_index": k, "ok": True, "cmd": "MOVE_L", "seq": res["seq"], "batch_size": b - a}
@@ -474,7 +631,7 @@ class BridgeController:
                     step = steps[a]
                     if self._is_makita(step) and bool(step.get("state")):
                         self._makita_on = True  # marca antes: ACK perdido não pode esconder a pistola ligada
-                    res = self.hub.execute_step(step, timeout_s=timeout_s)
+                    res = self.hub.execute_step(step, timeout_s=timeout_s, abort_event=cancel)
                     results.append({"step_index": a, **res})
                     if self._is_makita(step) and not bool(step.get("state")):
                         self._makita_on = False
@@ -486,7 +643,8 @@ class BridgeController:
         except Exception as exc:
             self._last_xyz = None  # pose real incerta após falha
             failsafe_ok = False
-            if self._makita_on:
+            # Em cancelamento a Makita é desligada mesmo que o estado local diga OFF (ACK perdido)
+            if self._makita_on or cancel.is_set():
                 try:
                     self.hub.execute_step(
                         {"cmd": "SET_DO", "pin": self.limits.makita_do_pin, "state": False},
@@ -499,11 +657,10 @@ class BridgeController:
             self.audit(
                 "execute_trajectory_error",
                 error=str(exc),
+                cancelled=cancel.is_set(),
                 makita_failsafe_off=failsafe_ok,
             )
             raise
-        finally:
-            self._motion_lock.release()
 
     def read_raw_registers(self, start_addr: int, count: int, fc: int = 0x03) -> Dict[str, Any]:
         if not isinstance(self.hub, ModbusRobotHub):
@@ -519,84 +676,693 @@ class BridgeController:
             "int16": raw_i16,
         }
 
+    # ------------------------------------------------------------------ Motion Studio
+    @staticmethod
+    def _parse_finite_float(raw: Any, field: str) -> float:
+        if raw is None or isinstance(raw, bool):
+            raise ValueError(f"{field} deve ser um número finito.")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field} deve ser um número finito.") from exc
+        if not math.isfinite(val):
+            raise ValueError(f"{field} deve ser um número finito.")
+        return val
+
+    @staticmethod
+    def _parse_finite_int(raw: Any, field: str) -> int:
+        if raw is None or isinstance(raw, bool):
+            raise ValueError(f"{field} deve ser um número inteiro.")
+        if isinstance(raw, float):
+            if not math.isfinite(raw) or not raw.is_integer():
+                raise ValueError(f"{field} deve ser um número inteiro.")
+            return int(raw)
+        try:
+            return int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field} deve ser um número inteiro.") from exc
+
+    def update_runtime_config(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
+        new_speed = self.speed_override_pct
+        new_overhead = self.handshake_overhead_s
+        new_batch: Optional[int] = None
+
+        if "speed_override_pct" in cfg:
+            val_f = self._parse_finite_float(cfg["speed_override_pct"], "speed_override_pct")
+            new_speed = min(100.0, max(1.0, val_f))
+        if "handshake_overhead_s" in cfg:
+            val_f = self._parse_finite_float(cfg["handshake_overhead_s"], "handshake_overhead_s")
+            new_overhead = max(0.0, min(2.0, val_f))
+        batch_key = (
+            "modbus_batch_max_poses"
+            if "modbus_batch_max_poses" in cfg
+            else ("batch_max_poses" if "batch_max_poses" in cfg else None)
+        )
+        if batch_key is not None:
+            val_i = self._parse_finite_int(cfg[batch_key], batch_key)
+            if val_i not in (0, 1) and not (2 <= val_i <= 16):
+                raise ValueError("modbus_batch_max_poses deve ser 0 ou entre 2 e 16.")
+            new_batch = val_i
+
+        self.speed_override_pct = new_speed
+        self.handshake_overhead_s = new_overhead
+        if new_batch is not None and hasattr(self.hub, "batch_max_poses"):
+            self.hub.batch_max_poses = new_batch
+        self.audit(
+            "runtime_config_update",
+            speed_override_pct=self.speed_override_pct,
+            handshake_overhead_s=self.handshake_overhead_s,
+            batch_max_poses=int(getattr(self.hub, "batch_max_poses", 0)),
+        )
+        return {
+            "ok": True,
+            "speed_override_pct": self.speed_override_pct,
+            "handshake_overhead_s": self.handshake_overhead_s,
+            "batch_max_poses": int(getattr(self.hub, "batch_max_poses", 0)),
+        }
+
+    def compile_studio_recipe(self, recipe: Dict[str, Any]) -> Dict[str, Any]:
+        compiled = compile_recipe(recipe)
+        steps = compiled["steps"]
+        violations: List[Dict[str, Any]] = []
+        plan: Optional[Dict[str, Any]] = None
+        if not steps:
+            return {
+                "ok": True,
+                "valid": False,
+                "validation_error": "Adicione ao menos um objeto geométrico ou comando.",
+                "violations": [],
+                "plan": None,
+                **compiled,
+            }
+        owners = compiled.get("step_object_ids") or []
+        for idx, st in enumerate(steps):
+            try:
+                self.validator.validate_step(st)
+            except (SafetyViolationError, KeyError, TypeError, ValueError) as exc:
+                bad_pose = st.get("pose") or st.get("end_pose")
+                violations.append(
+                    {
+                        "step_index": idx,
+                        "object_id": owners[idx] if idx < len(owners) else None,
+                        "error": str(exc),
+                        "pose": bad_pose,
+                    }
+                )
+        if not violations:
+            plan = self._plan_summary(steps)
+        return {
+            "ok": True,
+            "valid": len(violations) == 0,
+            "validation_error": violations[0]["error"] if violations else None,
+            "violations": violations[:20],
+            "violating_object_ids": sorted({v["object_id"] for v in violations if v.get("object_id")}),
+            "plan": plan,
+            "safety_limits": self.limits.to_dict(),
+            **compiled,
+        }
+
+    def execute_studio_recipe(self, recipe: Dict[str, Any], async_exec: bool = True) -> Dict[str, Any]:
+        comp = self.compile_studio_recipe(recipe)
+        if not comp["valid"]:
+            raise SafetyViolationError(comp["validation_error"] or "Receita inválida.")
+        steps = comp["steps"]
+        self.validator.validate_trajectory(steps)
+        # Lock adquirido AQUI (thread HTTP) e entregue ao worker: dois /geometry/execute simultâneos
+        # não passam mais ambos pelo teste locked() antes de qualquer um adquirir.
+        self._acquire_motion_lock()
+
+        if not async_exec:
+            try:
+                res = self._execute_locked(steps)
+            finally:
+                self._motion_lock.release()
+            return {"ok": True, "started": False, "metrics": comp["metrics"], "plan": comp["plan"], **res}
+
+        job_id = secrets.token_hex(4)
+        units_total = len((comp.get("plan") or {}).get("execution_units") or [])
+        t_start = time.monotonic()
+        with self._job_lock:
+            self._active_job = {
+                "job_id": job_id,
+                "name": str(recipe.get("name") or "Receita"),
+                "state": "running",
+                "steps_total": len(steps),
+                "step_index": 0,
+                "units_total": units_total,
+                "unit_index": 0,
+                "step_object_ids": comp.get("step_object_ids"),
+                "started_at": datetime.now().astimezone().strftime("%H:%M:%S"),
+                "elapsed_s": 0.0,
+                "error": None,
+            }
+
+        def _worker() -> None:
+            try:
+                self._execute_locked(steps)
+                with self._job_lock:
+                    if self._active_job and self._active_job["job_id"] == job_id:
+                        self._active_job["state"] = "done"
+                        self._active_job["step_index"] = len(steps)
+                        self._active_job["unit_index"] = units_total
+                        self._active_job["elapsed_s"] = round(time.monotonic() - t_start, 2)
+            except Exception as exc:
+                with self._job_lock:
+                    if self._active_job and self._active_job["job_id"] == job_id:
+                        self._active_job["state"] = "stopped" if self._job_cancel.is_set() else "error"
+                        self._active_job["error"] = str(exc)
+                        self._active_job["elapsed_s"] = round(time.monotonic() - t_start, 2)
+            finally:
+                self._motion_lock.release()
+
+        try:
+            threading.Thread(target=_worker, name=f"StudioJob-{job_id}", daemon=True).start()
+        except Exception:
+            self._motion_lock.release()
+            raise
+        return {
+            "ok": True,
+            "started": True,
+            "job_id": job_id,
+            "steps_total": len(steps),
+            "metrics": comp["metrics"],
+            "plan": comp["plan"],
+        }
+
+    # ------------------------------------------------------------------ Receitas (recipes/)
+    @staticmethod
+    def _sanitize_slug(name: str) -> str:
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", name.strip()).strip("_").lower()
+        if not slug or len(slug) > 64:
+            raise ValueError("Nome da receita deve conter 1..64 caracteres alfanuméricos.")
+        return slug
+
+    def list_recipes(self) -> List[Dict[str, Any]]:
+        if not self.recipes_dir.exists():
+            return []
+        items: List[Dict[str, Any]] = []
+        for p in sorted(self.recipes_dir.glob("*.json")):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8-sig"))
+                items.append(
+                    {
+                        "slug": p.stem,
+                        "name": str(data.get("name") or p.stem),
+                        "objects_count": len(data.get("objects") or []),
+                        "updated_at": datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
+                    }
+                )
+            except Exception:
+                continue
+        return items
+
+    def load_recipe(self, slug: str) -> Dict[str, Any]:
+        safe = self._sanitize_slug(slug)
+        path = self.recipes_dir / f"{safe}.json"
+        if not path.exists():
+            raise FileNotFoundError(f"Receita não encontrada: {safe}")
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+
+    def save_recipe(self, name: str, recipe: Dict[str, Any]) -> Dict[str, Any]:
+        safe = self._sanitize_slug(name)
+        self.recipes_dir.mkdir(parents=True, exist_ok=True)
+        payload = dict(recipe)
+        payload["name"] = str(recipe.get("name") or name).strip() or safe
+        path = self.recipes_dir / f"{safe}.json"
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return {"ok": True, "slug": safe, "name": payload["name"]}
+
+    def delete_recipe(self, slug: str) -> Dict[str, Any]:
+        safe = self._sanitize_slug(slug)
+        path = self.recipes_dir / f"{safe}.json"
+        if not path.exists():
+            raise FileNotFoundError(f"Receita não encontrada: {safe}")
+        path.unlink()
+        return {"ok": True, "deleted": safe}
+
+    # ------------------------------------------------------------------ Cena CAM (CAD + Visão)
+    def list_scene_demos(self) -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "cad_demos": cad_seams.list_demo_assemblies(),
+            "vision_demos": [
+                {
+                    "slug": "bench_photo_demo",
+                    "title": "Foto da Bancada (ArUco + 3 Fendas)",
+                    "desc": "Chapa metálica com marcador ArUco 50 mm e 3 juntas planares",
+                }
+            ],
+        }
+
+    def get_active_scene(self) -> Dict[str, Any]:
+        with self._scene_lock:
+            if not self._active_scene:
+                return {"ok": True, "scene": None, "candidate_seams": []}
+            return {
+                "ok": True,
+                "scene": self._active_scene["web_scene"],
+                "candidate_seams": self._active_scene["candidate_seams"],
+            }
+
+    def clear_active_scene(self) -> Dict[str, Any]:
+        with self._scene_lock:
+            self._active_scene = None
+        return {"ok": True, "scene": None, "candidate_seams": []}
+
+    @staticmethod
+    def _parse_detect_opts(raw: Any) -> Dict[str, Any]:
+        d = raw if isinstance(raw, dict) else {}
+        return {
+            "gap_tol_mm": max(0.2, min(25.0, float(d.get("gap_tol_mm", 2.5)))),
+            "min_length_mm": max(2.0, min(500.0, float(d.get("min_length_mm", 12.0)))),
+            "sharp_angle_deg": max(5.0, min(85.0, float(d.get("sharp_angle_deg", 25.0)))),
+            "top_only": bool(d.get("top_only", False)),
+        }
+
+    def load_cad_scene(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        demo = payload.get("demo")
+        if demo:
+            raw_parts = cad_seams.build_demo_assembly(str(demo))
+            title = str(demo)
+        else:
+            files = payload.get("files") or []
+            scale = float(payload.get("scale", 1.0))
+            raw_parts = cad_seams.parse_assembly_files(files, scale=scale)
+            title = str(files[0].get("name") or "Montagem CAD") if files else "Montagem CAD"
+
+        place = payload.get("placement") or {}
+        if not place and demo:
+            place = {"auto_ground_z": True, "auto_center_xy": True}
+        placed, xform = cad_seams.transform_parts(
+            raw_parts,
+            dx=float(place.get("dx", 0.0)),
+            dy=float(place.get("dy", 0.0)),
+            dz=float(place.get("dz", 0.0)),
+            rz_deg=float(place.get("rz_deg", 0.0)),
+            auto_ground_z=bool(place.get("auto_ground_z", True)),
+            auto_center_xy=bool(place.get("auto_center_xy", True)),
+        )
+        opts = self._parse_detect_opts(payload.get("detect_opts"))
+        seams = cad_seams.detect_assembly_seams(placed, **opts)
+        scene_id = secrets.token_hex(4)
+        web_scene = {
+            "id": scene_id,
+            "source": "cad_assembly",
+            "title": title,
+            "parts": cad_seams.serialize_scene_for_web(placed),
+            "bounds": cad_seams.part_bounds(placed),
+            "transform": xform,
+            "detect_opts": opts,
+        }
+        with self._scene_lock:
+            self._active_scene = {
+                "id": scene_id,
+                "source": "cad_assembly",
+                "title": title,
+                "raw_parts": raw_parts,
+                "placed_parts": placed,
+                "transform": xform,
+                "detect_opts": opts,
+                "web_scene": web_scene,
+                "candidate_seams": seams,
+            }
+        self.audit("scene_cad_loaded", title=title, parts=len(placed), seams=len(seams))
+        return {"ok": True, "scene": web_scene, "candidate_seams": seams}
+
+    def redetect_scene_seams(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        with self._scene_lock:
+            cur = self._active_scene
+        if not cur or cur.get("source") != "cad_assembly":
+            raise ValueError("Nenhuma montagem CAD carregada no momento.")
+        opts = self._parse_detect_opts(payload)
+        seams = cad_seams.detect_assembly_seams(cur["placed_parts"], **opts)
+        with self._scene_lock:
+            if self._active_scene and self._active_scene["id"] == cur["id"]:
+                self._active_scene["detect_opts"] = opts
+                self._active_scene["web_scene"]["detect_opts"] = opts
+                self._active_scene["candidate_seams"] = seams
+        return {"ok": True, "scene": cur["web_scene"], "candidate_seams": seams}
+
+    def transform_active_scene(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        with self._scene_lock:
+            cur = self._active_scene
+        if not cur or cur.get("source") != "cad_assembly":
+            raise ValueError("Nenhuma montagem CAD carregada para reposicionar.")
+        placed, xform = cad_seams.transform_parts(
+            cur["raw_parts"],
+            dx=float(payload.get("dx", 0.0)),
+            dy=float(payload.get("dy", 0.0)),
+            dz=float(payload.get("dz", 0.0)),
+            rz_deg=float(payload.get("rz_deg", 0.0)),
+            auto_ground_z=bool(payload.get("auto_ground_z", False)),
+            auto_center_xy=bool(payload.get("auto_center_xy", False)),
+        )
+        opts = cur["detect_opts"]
+        seams = cad_seams.detect_assembly_seams(placed, **opts)
+        web_scene = {
+            **cur["web_scene"],
+            "parts": cad_seams.serialize_scene_for_web(placed),
+            "bounds": cad_seams.part_bounds(placed),
+            "transform": xform,
+        }
+        with self._scene_lock:
+            if self._active_scene and self._active_scene["id"] == cur["id"]:
+                self._active_scene["placed_parts"] = placed
+                self._active_scene["transform"] = xform
+                self._active_scene["web_scene"] = web_scene
+                self._active_scene["candidate_seams"] = seams
+        return {"ok": True, "scene": web_scene, "candidate_seams": seams}
+
+    def load_vision_scene(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if payload.get("demo"):
+            img_bytes, meta = vision_seams.build_demo_vision_image()
+            aruco_mm = float(payload.get("aruco_size_mm", meta["aruco_size_mm"]))
+        else:
+            b64 = str(payload.get("image_b64") or "")
+            if not b64:
+                raise ValueError("Informe 'image_b64' ou 'demo: true'.")
+            if "," in b64 and b64.startswith("data:"):
+                b64 = b64.split(",", 1)[1]
+            import base64 as _b64
+
+            img_bytes = _b64.b64decode(b64)
+            aruco_mm = float(payload.get("aruco_size_mm", 50.0))
+
+        res = vision_seams.detect_vision_seams(
+            img_bytes,
+            aruco_size_mm=aruco_mm,
+            fallback_width_mm=float(payload.get("fallback_width_mm", 300.0)),
+            min_length_mm=float(payload.get("min_length_mm", 15.0)),
+            threshold_c=float(payload.get("threshold_c", 8.0)),
+            num_points=int(payload.get("num_points", 60)),
+        )
+        scene_id = secrets.token_hex(4)
+        web_scene = {"id": scene_id, **res["scene"]}
+        seams = res["candidate_seams"]
+        with self._scene_lock:
+            self._active_scene = {
+                "id": scene_id,
+                "source": "vision_image",
+                "web_scene": web_scene,
+                "candidate_seams": seams,
+            }
+        self.audit("scene_vision_loaded", calibration=web_scene["calibration"], seams=len(seams))
+        return {"ok": True, "scene": web_scene, "candidate_seams": seams}
+
+    @staticmethod
+    def optimize_seams_order(payload: Dict[str, Any]) -> Dict[str, Any]:
+        items = payload.get("items") or []
+        if not isinstance(items, list):
+            raise ValueError("'items' deve ser uma lista.")
+        raw_start = payload.get("start_xyz") or [0.0, 0.0, 0.0]
+        start = (float(raw_start[0]), float(raw_start[1]), float(raw_start[2]))
+        res = cad_seams.optimize_seam_order(items, start_xyz=start)
+        return {"ok": True, **res}
+
+
+_CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json; charset=utf-8",
+}
+
+
+_MAX_BODY_BYTES = 2 * 1024 * 1024
+_MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+_FAVICON_SVG = (
+    b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    b'<rect width="32" height="32" rx="6" fill="#0f172a"/>'
+    b'<circle cx="16" cy="16" r="9" fill="none" stroke="#38bdf8" stroke-width="2.5"/>'
+    b'<circle cx="16" cy="16" r="2.5" fill="#f8fafc"/>'
+    b"</svg>"
+)
+_LOOPBACK_HOSTNAMES = ("127.0.0.1", "localhost", "[::1]")
+_SECURITY_HEADERS = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    (
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'",
+    ),
+)
+
+
+class _RequestRejected(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
 
 def make_http_server(controller: BridgeController, host: str, port: int) -> ThreadingHTTPServer:
+    ui_session_token = secrets.token_urlsafe(24)
+    httpd_ref: Dict[str, Any] = {}
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
+
+        def end_headers(self) -> None:
+            for name, value in _SECURITY_HEADERS:
+                self.send_header(name, value)
+            super().end_headers()
+
+        def _is_loopback(self) -> bool:
+            return self.client_address[0] in ("127.0.0.1", "::1")
+
+        def _bound_port(self) -> int:
+            srv = httpd_ref.get("srv")
+            return int(srv.server_address[1]) if srv is not None else int(port)
+
+        def _host_is_loopback(self) -> bool:
+            """Anti DNS-rebinding: o cookie de sessão só vale com Host literal de loopback.
+
+            Um domínio externo que resolva para 127.0.0.1 chega aqui com Host: evil.example:8080 e
+            não recebe nem usa o cookie (Bearer continua aceito: o atacante não conhece o token).
+            """
+            raw = (self.headers.get("Host") or "").strip().lower()
+            allowed = {f"{h}:{self._bound_port()}" for h in _LOOPBACK_HOSTNAMES}
+            return raw in allowed
+
+        def _origin_ok(self) -> bool:
+            """Origin ausente (navegação/curl) ou exatamente a própria origem loopback."""
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if not origin:
+                return True
+            return origin == f"http://{(self.headers.get('Host') or '').strip().lower()}"
 
         def _send_json(self, status_code: int, payload: Dict[str, Any]) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status_code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_static(self, file_path: Path, set_ui_cookie: bool = False) -> None:
+            if not file_path.exists() or not file_path.is_file():
+                self._send_json(404, {"ok": False, "error": "Arquivo estático não encontrado."})
+                return
+            data = file_path.read_bytes()
+            ctype = _CONTENT_TYPES.get(file_path.suffix.lower(), "application/octet-stream")
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            if set_ui_cookie and self._is_loopback() and self._host_is_loopback():
+                self.send_header(
+                    "Set-Cookie",
+                    f"hcr14_ui={ui_session_token}; HttpOnly; SameSite=Strict; Path=/",
+                )
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _cookie_session_ok(self) -> bool:
+            if not (self._is_loopback() and self._host_is_loopback() and self._origin_ok()):
+                return False
+            # same-site NÃO basta: localhost:3000 é same-site com localhost:8080 e cookies não
+            # isolam porta. Só a própria origem (ou navegação direta, 'none') usa a sessão.
+            sfs = (self.headers.get("Sec-Fetch-Site") or "").lower()
+            if sfs not in ("", "same-origin", "none"):
+                return False
+            raw_cookie = self.headers.get("Cookie", "")
+            if not raw_cookie:
+                return False
+            jar = SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+            except Exception:
+                return False
+            morsel = jar.get("hcr14_ui")
+            return morsel is not None and secrets.compare_digest(morsel.value, ui_session_token)
+
         def _check_auth(self) -> bool:
             auth = self.headers.get("Authorization", "")
-            if auth != f"Bearer {controller.auth_token}":
-                self._send_json(401, {"ok": False, "error": "Unauthorized: Bearer token inválido."})
-                return False
-            return True
+            if secrets.compare_digest(auth.encode("utf-8"), f"Bearer {controller.auth_token}".encode("utf-8")):
+                return True
+            if self._cookie_session_ok():
+                return True
+            self._send_json(401, {"ok": False, "error": "Unauthorized: Bearer token inválido."})
+            return False
 
-        def _read_json(self) -> Dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0"))
+        def _read_json(self, max_bytes: int = _MAX_BODY_BYTES) -> Dict[str, Any]:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                raise _RequestRejected(400, "Content-Length inválido.")
+            if length < 0 or length > max_bytes:
+                raise _RequestRejected(413, f"Corpo excede {max_bytes} bytes.")
+            if length > 0:
+                # Exigir application/json força preflight CORS em qualquer POST cross-origin
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype != "application/json":
+                    # Drena o corpo antes de responder 415: no loopback Windows, fechar o socket
+                    # com bytes não lidos emite TCP RST (WinError 10053) antes do cliente ler o 415.
+                    self.rfile.read(length)
+                    raise _RequestRejected(415, "Content-Type deve ser application/json.")
             raw = self.rfile.read(length) if length > 0 else b"{}"
-            return json.loads(raw.decode("utf-8"))
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise _RequestRejected(400, f"JSON inválido: {exc}")
+            if not isinstance(data, dict):
+                raise _RequestRejected(400, "Corpo JSON deve ser um objeto.")
+            return data
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path == "/health":
-                self._send_json(200, {"ok": True, "service": "hcr14-bridge"})
+            path = self.path.split("?", 1)[0]
+            if path == "/health":
+                self._send_json(200, {"ok": True, "service": "hcr14-bridge", "simulation": controller.simulation})
+                return
+            if path == "/favicon.ico":
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml")
+                self.send_header("Content-Length", str(len(_FAVICON_SVG)))
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
+                self.wfile.write(_FAVICON_SVG)
+                return
+            if path in ("/", "/index.html", "/studio"):
+                self._send_static(controller.web_dir / "index.html", set_ui_cookie=True)
+                return
+            if path.startswith("/assets/"):
+                rel = unquote(path[len("/assets/") :])
+                if "/" in rel or "\\" in rel or ".." in rel:
+                    self._send_json(400, {"ok": False, "error": "Caminho inválido."})
+                    return
+                self._send_static(controller.web_dir / rel)
                 return
             if not self._check_auth():
                 return
             try:
-                if self.path == "/status":
+                if path == "/status":
                     self._send_json(200, controller.get_status())
                     return
-                self._send_json(404, {"ok": False, "error": f"Rota não encontrada: {self.path}"})
+                if path == "/recipes":
+                    self._send_json(200, {"ok": True, "recipes": controller.list_recipes()})
+                    return
+                if path == "/scene/demos":
+                    self._send_json(200, controller.list_scene_demos())
+                    return
+                if path == "/scene/current":
+                    self._send_json(200, controller.get_active_scene())
+                    return
+                if path.startswith("/recipes/"):
+                    slug = unquote(path[len("/recipes/") :])
+                    self._send_json(200, {"ok": True, "slug": slug, "recipe": controller.load_recipe(slug)})
+                    return
+                self._send_json(404, {"ok": False, "error": f"Rota não encontrada: {path}"})
+            except FileNotFoundError as exc:
+                self._send_json(404, {"ok": False, "error": str(exc)})
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
 
         def do_POST(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
             if not self._check_auth():
                 return
             try:
-                body = self._read_json()
-                if self.path == "/arm":
+                max_len = _MAX_UPLOAD_BYTES if path in ("/scene/cad", "/scene/vision") else _MAX_BODY_BYTES
+                body = self._read_json(max_bytes=max_len)
+                if path == "/arm":
                     res = controller.set_armed(
                         armed=bool(body.get("armed", True)),
                         operator_confirmed=bool(body.get("operator_confirmed", False)),
                     )
                     self._send_json(200, res)
                     return
-                if self.path == "/disarm":
+                if path == "/disarm":
                     self._send_json(200, controller.set_armed(armed=False, operator_confirmed=False))
                     return
-                if self.path == "/stop":
+                if path == "/stop":
                     self._send_json(200, controller.emergency_stop())
                     return
-                if self.path == "/command":
+                if path == "/config":
+                    self._send_json(200, controller.update_runtime_config(body))
+                    return
+                if path == "/command":
                     step = body["step"]
                     dry_run = bool(body.get("dry_run", True))
                     self._send_json(200, controller.run_steps([step], dry_run=dry_run))
                     return
-                if self.path == "/trajectory":
+                if path == "/trajectory":
                     steps = body["steps"]
                     dry_run = bool(body.get("dry_run", True))
                     self._send_json(200, controller.run_steps(steps, dry_run=dry_run))
                     return
-                if self.path == "/registers/read":
+                if path == "/registers/read":
                     start = int(body["start_addr"])
                     count = int(body.get("count", 6))
                     fc = int(body.get("fc", 3))
                     self._send_json(200, controller.read_raw_registers(start, count, fc=fc))
                     return
-                self._send_json(404, {"ok": False, "error": f"Rota não encontrada: {self.path}"})
+                if path == "/geometry/parse":
+                    expr = str(body.get("expression", ""))
+                    self._send_json(200, {"ok": True, "object": parse_geogebra_command(expr)})
+                    return
+                if path == "/geometry/compile":
+                    recipe = body.get("recipe", body)
+                    self._send_json(200, controller.compile_studio_recipe(recipe))
+                    return
+                if path == "/geometry/execute":
+                    recipe = body.get("recipe", body)
+                    async_exec = bool(body.get("async", True))
+                    self._send_json(200, controller.execute_studio_recipe(recipe, async_exec=async_exec))
+                    return
+                if path == "/recipes":
+                    name = str(body.get("name") or body.get("slug") or "")
+                    recipe = body.get("recipe") or {}
+                    self._send_json(200, controller.save_recipe(name, recipe))
+                    return
+                if path == "/scene/cad":
+                    self._send_json(200, controller.load_cad_scene(body))
+                    return
+                if path == "/scene/vision":
+                    self._send_json(200, controller.load_vision_scene(body))
+                    return
+                if path == "/scene/redetect":
+                    self._send_json(200, controller.redetect_scene_seams(body))
+                    return
+                if path == "/scene/transform":
+                    self._send_json(200, controller.transform_active_scene(body))
+                    return
+                if path == "/scene/optimize-order":
+                    self._send_json(200, controller.optimize_seams_order(body))
+                    return
+                self._send_json(404, {"ok": False, "error": f"Rota não encontrada: {path}"})
+            except _RequestRejected as exc:
+                self._send_json(exc.status, {"ok": False, "error": str(exc)})
             except SafetyViolationError as exc:
                 self._send_json(400, {"ok": False, "error": f"SafetyViolationError: {exc}"})
-            except MotionBusyError as exc:
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except (MotionBusyError, ChannelBusyError) as exc:
                 self._send_json(409, {"ok": False, "error": f"MotionBusyError: {exc}"})
             except NotImplementedError as exc:
                 self._send_json(501, {"ok": False, "error": str(exc)})
@@ -605,7 +1371,29 @@ def make_http_server(controller: BridgeController, host: str, port: int) -> Thre
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
 
-    return ThreadingHTTPServer((host, port), Handler)
+        def do_DELETE(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if not self._check_auth():
+                return
+            try:
+                if path.startswith("/recipes/"):
+                    slug = unquote(path[len("/recipes/") :])
+                    self._send_json(200, controller.delete_recipe(slug))
+                    return
+                if path == "/scene":
+                    self._send_json(200, controller.clear_active_scene())
+                    return
+                self._send_json(404, {"ok": False, "error": f"Rota não encontrada: {path}"})
+            except FileNotFoundError as exc:
+                self._send_json(404, {"ok": False, "error": str(exc)})
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+
+    srv = ThreadingHTTPServer((host, port), Handler)
+    httpd_ref["srv"] = srv
+    return srv
 
 
 def load_settings(path: Path) -> Dict[str, Any]:
@@ -614,20 +1402,65 @@ def load_settings(path: Path) -> Dict[str, Any]:
 
 def main() -> None:
     default_cfg = Path(__file__).parent / "bridge_settings.json"
-    parser = argparse.ArgumentParser(description="Servidor Ponte Hanwha HCR-14 (HTTP REST + Modbus/Socket)")
+    parser = argparse.ArgumentParser(description="Servidor Ponte + Motion Studio Hanwha HCR-14")
     parser.add_argument("--config", type=Path, default=default_cfg, help="Caminho para arquivo JSON de configuração.")
+    parser.add_argument(
+        "--sim",
+        action="store_true",
+        help="Sobe o robô virtual (MockModbusHCR14) embutido para testar o Motion Studio offline.",
+    )
+    parser.add_argument("--port", type=int, default=None, help="Sobrescreve a porta HTTP (padrão do config: 8080).")
+    parser.add_argument("--open", action="store_true", help="Abre o HCR-14 Motion Studio no navegador.")
     args = parser.parse_args()
 
-    settings = load_settings(args.config)
+    if args.config.exists():
+        settings = load_settings(args.config)
+    elif args.sim:
+        settings = load_settings(Path(__file__).parent / "bridge_settings.example.json")
+    else:
+        raise FileNotFoundError(f"Arquivo de configuração não encontrado: {args.config}")
+
+    mock_robot = None
+    if args.sim:
+        from mock_hcr14_client import MockModbusHCR14
+
+        settings = dict(settings)
+        settings["transport"] = "modbus"
+        settings["modbus_host"] = "127.0.0.1"
+        settings["modbus_command_server_host"] = "127.0.0.1"
+        settings["modbus_command_server_port"] = 0
+        settings["modbus_batch_max_poses"] = 16
+        settings["speed_override_pct"] = 100.0
+        settings["handshake_overhead_s"] = 0.04
+        settings["simulation"] = True
+
     controller = BridgeController(settings)
     controller.start()
 
-    http_host = str(settings.get("bridge_http_host", "127.0.0.1"))
-    http_port = int(settings.get("bridge_http_port", 8080))
-    httpd = make_http_server(controller, http_host, http_port)
+    if args.sim:
+        from mock_hcr14_client import MockModbusHCR14
 
-    print(f"[hcr14-bridge] HTTP REST ativo em http://{http_host}:{http_port}")
-    if settings.get("transport", "modbus") == "modbus":
+        mock_robot = MockModbusHCR14(
+            controller.hub.cmd_server.bound_port,
+            signal_hz=25.0,
+            script_wait_s=0.01,
+            motion_time_scale=0.35,
+            batch_enabled=True,
+        )
+        mock_robot.start()
+        controller.hub.client.port = mock_robot.robot_port
+        # Move pose inicial do simulador para centro seguro da bancada
+        mock_robot._set_pose([350.0, 0.0, 50.0, 180.0, 0.0, 0.0])
+
+    http_host = str(settings.get("bridge_http_host", "127.0.0.1"))
+    http_port = int(args.port if args.port is not None else settings.get("bridge_http_port", 8080))
+    httpd = make_http_server(controller, http_host, http_port)
+    studio_url = f"http://{http_host}:{http_port}/"
+
+    print(f"[hcr14-bridge] Motion Studio & HTTP REST ativos em {studio_url}")
+    if args.sim:
+        print(f"[hcr14-bridge] MODO SIMULAÇÃO ativo (MockModbusHCR14 porta {mock_robot.robot_port}, MOVE_L_BATCH=16)")
+    elif settings.get("transport", "modbus") == "modbus":
         print(
             f"[hcr14-bridge] Modbus cliente -> {settings.get('modbus_host')}:{settings.get('modbus_port')} | "
             f"Modbus command server -> {settings.get('modbus_command_server_host')}:{settings.get('modbus_command_server_port')}"
@@ -637,12 +1470,17 @@ def main() -> None:
             f"[hcr14-bridge] Socket TCP -> {settings.get('robot_socket_host')}:{settings.get('robot_socket_port')}"
         )
 
+    if args.open:
+        threading.Timer(0.4, lambda: webbrowser.open(studio_url)).start()
+
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n[hcr14-bridge] Encerrando servidor ponte...")
     finally:
         httpd.server_close()
+        if mock_robot is not None:
+            mock_robot.stop()
         controller.stop()
 
 

@@ -353,21 +353,37 @@ class TestModbusServerAndHybridE2E(unittest.TestCase):
             t_http.start()
             try:
                 ctrl.set_armed(True, operator_confirmed=True)
-                # Dispara WAIT de 0.35s em thread 1 ocupando _motion_lock
-                t1 = threading.Thread(
-                    target=lambda: ctrl.run_steps([{"cmd": "WAIT", "seconds": 0.35}], dry_run=False)
-                )
+                # Dispara WAIT longo em thread 1 ocupando _motion_lock. Espera o lock de fato estar
+                # tomado (antes: sleep fixo de 50 ms + urllib lento no Windows = teste intermitente).
+                t1_errors: list = []
+
+                def _hold_lock() -> None:
+                    try:
+                        ctrl.run_steps([{"cmd": "WAIT", "seconds": 1.5}], dry_run=False)
+                    except Exception as exc:  # esperado: WAIT abortado pelo disarm
+                        t1_errors.append(exc)
+
+                t1 = threading.Thread(target=_hold_lock)
                 t1.start()
-                time.sleep(0.05)
+                deadline = time.monotonic() + 2.0
+                while not ctrl._motion_lock.locked() and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                self.assertTrue(ctrl._motion_lock.locked())
                 code, err = _http_json(
                     f"http://127.0.0.1:{http_port}/command",
                     "POST",
                     "tok",
                     {"step": {"cmd": "WAIT", "seconds": 0.05}, "dry_run": False},
                 )
-                t1.join(timeout=2.0)
                 self.assertEqual(code, 409)
                 self.assertIn("MotionBusyError", err["error"])
+                # disarm acorda o WAIT (interrompível); o failsafe Makita OFF que segue espera até
+                # 5 s pelo ACK (aqui não há Rodi conectado), por isso o join folgado.
+                ctrl.set_armed(False)
+                t1.join(timeout=8.0)
+                self.assertFalse(t1.is_alive())
+                self.assertEqual(len(t1_errors), 1)
+                self.assertIn("interrompido", str(t1_errors[0]))
             finally:
                 httpd.shutdown()
                 httpd.server_close()

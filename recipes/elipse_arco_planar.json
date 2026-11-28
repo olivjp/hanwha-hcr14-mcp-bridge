@@ -1,0 +1,59 @@
+{
+  "name": "Elipse + Arco (Ensaio Planar)",
+  "frame": {
+    "mode": "local_2d",
+    "x": 350.0,
+    "y": 0.0,
+    "z": -13.7,
+    "rx": 0.0,
+    "ry": 0.0,
+    "rz": 0.0,
+    "tcp_rx": 180.0,
+    "tcp_ry": 0.0,
+    "tcp_rz": 0.0
+  },
+  "process": {
+    "vel_mm_s": 35.0,
+    "acc_mm_s2": 200.0,
+    "approach_vel_mm_s": 80.0,
+    "approach_acc_mm_s2": 300.0,
+    "chord_tol_mm": 0.25,
+    "blend_mm": null,
+    "auto_approach_exit": true,
+    "approach_z_mm": 50.0,
+    "exit_z_mm": 50.0,
+    "use_makita": false,
+    "makita_pin": 0,
+    "pre_press_s": 0.25,
+    "cutoff_pct": 90.0
+  },
+  "objects": [
+    {
+      "id": "obj_1",
+      "type": "ellipse",
+      "name": "Elipse Principal",
+      "cx": 0,
+      "cy": 0,
+      "rx": 70,
+      "ry": 38,
+      "angle_deg": 15,
+      "start_deg": 0,
+      "end_deg": 360,
+      "ccw": true,
+      "enabled": true
+    },
+    {
+      "id": "obj_2",
+      "type": "arc",
+      "name": "Arco Externo",
+      "cx": 0,
+      "cy": 0,
+      "radius": 95,
+      "start_deg": -45,
+      "end_deg": 45,
+      "ccw": true,
+      "use_move_arc": false,
+      "enabled": true
+    }
+  ]
+}

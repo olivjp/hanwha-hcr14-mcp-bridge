@@ -227,13 +227,28 @@ class MockModbusHCR14:
                         self._out_ack = -seq if status == 2 else seq  # ERR atômico no ACK
             time.sleep(max(self.script_wait_s, 0.001))
 
+    def _move_to_pose(self, target: List[float], vel: float) -> None:
+        dur = self._move_time_s(target, vel)
+        if dur <= 0.0:
+            self._set_pose(target)
+            return
+        start = list(self._pose)
+        steps = max(1, min(40, int(dur / 0.03)))
+        dt = dur / steps
+        for s in range(1, steps + 1):
+            if self._stop.is_set():
+                return
+            a = s / steps
+            interp = [start[k] + (target[k] - start[k]) * a for k in range(6)]
+            self._set_pose(interp)
+            time.sleep(dt)
+
     def _execute(self, cmd: int, raw: List[int], batch: List[int]) -> int:
         if cmd in self.fail_cmds:
             return 2
         vals = [uint16_to_int16(r) / 10.0 for r in raw[2:8]]
         if cmd in (1, 2):  # MOVE_L / MOVE_ARC
-            time.sleep(self._move_time_s(vals, uint16_to_int16(raw[8])))
-            self._set_pose(vals)
+            self._move_to_pose(vals, uint16_to_int16(raw[8]))
             self.executed_poses.append(vals)
             return 0
         if cmd == 3:  # MOVE_J
@@ -250,8 +265,7 @@ class MockModbusHCR14:
             for i in range(n):
                 off = 1 + 6 * i
                 pose = [uint16_to_int16(r) / 10.0 for r in batch[off : off + 6]]
-                time.sleep(self._move_time_s(pose, vel))
-                self._set_pose(pose)
+                self._move_to_pose(pose, vel)
                 self.executed_poses.append(pose)
             return 0
         if cmd == 99:  # STOP

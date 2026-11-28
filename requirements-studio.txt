@@ -1,0 +1,6 @@
+# Optional dependencies for HCR-14 Motion Studio CAM (CAD & Vision seam detection)
+# Core Modbus TCP bridge, MCP server, and 2D/3D geometry engine remain stdlib-only.
+numpy>=1.24
+scipy>=1.10
+opencv-python>=4.8
+scikit-image>=0.21

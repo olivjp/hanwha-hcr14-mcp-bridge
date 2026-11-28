@@ -2,7 +2,26 @@
 
 > **Agent-First Repository:** Paste this repository URL into your AI coding assistant (**Antigravity, Claude Code, Cursor, Codex, etc.**) and ask it to *"set up the Hanwha HCR-14 bridge on my computer"*. It will follow [`AGENTS.md`](./AGENTS.md) to configure everything automatically.
 
-Zero-dependency (Python 3.10+ stdlib) bidirectional **Modbus TCP Hybrid Bridge**, **HTTP REST API**, **Safety Validator**, **Telemetry Scanner**, and **MCP Server (JSON-RPC 2.0)** validated live on a **Hanwha® HCR-14** collaborative robot running **`Rodi S/W v3.003.000.002` / `CLINK.v3.003.000.002`**.
+Zero-dependency (Python 3.10+ stdlib core) bidirectional **Modbus TCP Hybrid Bridge**, **HCR-14 Motion Studio (3D CAM & Offline Simulator)**, **HTTP REST API**, **Safety Validator**, **Telemetry Scanner**, and **MCP Server (JSON-RPC 2.0)** validated live on a **Hanwha® HCR-14** collaborative robot running **`Rodi S/W v3.003.000.002` / `CLINK.v3.003.000.002`**.
+
+---
+
+## HCR-14 Motion Studio (3D CAM & Offline Simulator)
+
+Test and inspect the 3D sealing studio completely offline (no physical robot required) using the built-in `--sim` simulator (`MockModbusHCR14`):
+
+```bash
+git clone https://github.com/olivjp/hanwha-hcr14-mcp-bridge.git
+cd hanwha-hcr14-mcp-bridge
+pip install -r requirements-studio.txt
+python bridge_server.py --sim
+# Open http://127.0.0.1:8080/
+```
+
+**Studio capabilities:**
+- **CAD Multi-Part CAM (`cad_seams.py` + `samples/`):** Built-in multi-part assembly demos plus `.obj`/`.stl` upload (sample housing assembly included in `samples/`), automatic 3D interface/seam detection, edge selection, external/internal disambiguation, direction flip (`⇄`), and order optimization.
+- **Vision Pipeline (`vision_seams.py`):** ArUco (`DICT_4X4_50`) bench calibration + multi-seam computer-vision contour extraction and C² B-spline fitting on the same `CandidateSeam` workflow.
+- **3D WebGL & Kinematic Simulation (`web/mesh_gl.js`, `web/kinematics.js`):** Depth-buffered WebGL solid rendering, articulated HCR-14 IK simulation, Makita DCG180 digital-output (`DO`) toggle, travel/envelope visualization, and full safety envelope (`safety.py`) preview before arming hardware.
 
 ---
 
@@ -126,8 +145,12 @@ Telemetry reads are cheap (1 RTT, sub-millisecond on LAN). The real bottleneck i
 ```text
 ├── README.md                              # Overview and quickstart
 ├── AGENTS.md                              # Autonomous setup & safety protocol for AI agents
-├── bridge_server.py                       # HTTP REST (:8080) + Modbus/Socket orchestration + JSONL audit
+├── requirements-studio.txt                # Optional CAM deps (numpy, scipy, opencv-python, scikit-image)
+├── bridge_server.py                       # HTTP REST (:8080) + Motion Studio API + Modbus orchestration + audit log
 ├── modbus_transport.py                    # ModbusTCPClient + LocalModbusCommandServer (:502) + ModbusRobotHub
+├── geometry.py                            # 2D/3D sealing trajectory compiler (base, local_2d, plane_6d, seam_3d)
+├── cad_seams.py                           # OBJ/STL multi-part parsers, CAD demos & 3D seam/interface detector
+├── vision_seams.py                        # ArUco calibration & multi-seam B-spline extraction
 ├── safety.py                              # Physical & kinematic safety envelope validator
 ├── protocol.py                            # Pose6D & ASCII frames (Socket fallback & dry-run preview)
 ├── mcp_server.py                          # Stdio JSON-RPC 2.0 MCP server (11 hcr14_* tools)
@@ -138,11 +161,17 @@ Telemetry reads are cheap (1 RTT, sub-millisecond on LAN). The real bottleneck i
 ├── mcp_snippet.example.json               # Generic MCP client registration snippet
 ├── setup_auto.ps1                         # Automatic Windows setup + Firewall + connectivity test
 ├── setup_auto.sh                          # Automatic Linux/macOS setup + offline test runner
+├── web/                                   # HCR-14 Motion Studio frontend (WebGL + Canvas 2D + IK sim)
+├── samples/                               # Sample multi-part OBJ/STL CAD assemblies
+├── recipes/                               # Sample sealing recipes (JSON)
 ├── rodi/
 │   ├── hcr14_modbus_bridge.js             # Validated ES5 script for Rodi v3.003.000.002
 │   └── GUIA_TEACH_PENDANT.md              # Step-by-step Teach Pendant setup & troubleshooting
 ├── docs/
 │   └── TELEMETRIA_CORRENTES_TORQUES.md    # Guide to discovering joint current/torque Modbus registers
 └── tests/
-    └── test_bridge_and_mcp.py             # 7 automated E2E tests (Python stdlib unittest)
+    ├── test_bridge_and_mcp.py             # Modbus & MCP E2E tests
+    ├── test_cad_seams.py                  # CAD/Vision CAM seam detection tests
+    ├── test_geometry_studio.py            # Studio geometry, Auth/CSRF & simulation tests
+    └── test_kinematics_js.py              # Articulated HCR-14 DH/IK kinematic parity tests
 ```

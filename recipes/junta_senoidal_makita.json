@@ -1,0 +1,45 @@
+{
+  "name": "Junta Senoidal com Makita (90% corte)",
+  "frame": {
+    "mode": "local_2d",
+    "x": 380.0,
+    "y": 0.0,
+    "z": -13.7,
+    "rx": 0.0,
+    "ry": 0.0,
+    "rz": 0.0,
+    "tcp_rx": 180.0,
+    "tcp_ry": 0.0,
+    "tcp_rz": 0.0
+  },
+  "process": {
+    "vel_mm_s": 25.0,
+    "acc_mm_s2": 150.0,
+    "approach_vel_mm_s": 60.0,
+    "approach_acc_mm_s2": 250.0,
+    "chord_tol_mm": 0.25,
+    "blend_mm": null,
+    "auto_approach_exit": true,
+    "approach_z_mm": 50.0,
+    "exit_z_mm": 60.0,
+    "use_makita": true,
+    "makita_pin": 0,
+    "pre_press_s": 0.25,
+    "cutoff_pct": 90.0
+  },
+  "objects": [
+    {
+      "id": "obj_1",
+      "type": "sine_wave",
+      "name": "Cordão Senoidal",
+      "x0": -90,
+      "y0": 0,
+      "length": 180,
+      "amplitude": 18,
+      "cycles": 2,
+      "angle_deg": 0,
+      "phase_deg": 0,
+      "enabled": true
+    }
+  ]
+}

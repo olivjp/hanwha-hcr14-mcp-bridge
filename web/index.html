@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HCR-14 Motion Studio</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <!-- ============================== BARRA SUPERIOR ============================== -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <span class="brand-name">HCR-14 <span class="brand-sub">Studio</span></span>
+    </div>
+
+    <span class="sep-v brand-sep" aria-hidden="true"></span>
+
+    <div class="recipe-box">
+      <input id="recipe-name" class="recipe-name" type="text" maxlength="64" spellcheck="false" aria-label="Nome da receita" title="Renomear receita" />
+      <div class="tb-group" role="group" aria-label="Arquivo da receita">
+        <button id="btn-open" type="button" class="tb-btn" title="Abrir receita salva ou exemplo">
+          <svg viewBox="0 0 18 18" width="14" height="14" aria-hidden="true"><path d="M2.5 5.2a1.4 1.4 0 0 1 1.4-1.4h3.2l1.4 1.6h5.6a1.4 1.4 0 0 1 1.4 1.4v6.4a1.4 1.4 0 0 1-1.4 1.4H3.9a1.4 1.4 0 0 1-1.4-1.4z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+          <span>Abrir</span>
+        </button>
+        <button id="btn-save" type="button" class="tb-btn" title="Salvar em recipes/">
+          <svg viewBox="0 0 18 18" width="14" height="14" aria-hidden="true"><path d="M3.5 3.5h9l2 2v9a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M6 3.5v3.5h5.5V3.5M5.8 14.5v-4h6.4v4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+          <span>Salvar</span>
+        </button>
+      </div>
+      <div class="tb-group" role="group" aria-label="Histórico">
+        <button id="btn-undo" type="button" class="icon-btn quiet" title="Desfazer (Ctrl+Z)" aria-label="Desfazer">
+          <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M7 5L3 9l4 4M3.5 9H12a5 5 0 0 1 0 10h-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <button id="btn-redo" type="button" class="icon-btn quiet" title="Refazer (Ctrl+Shift+Z)" aria-label="Refazer">
+          <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M13 5l4 4-4 4M16.5 9H8a5 5 0 0 0 0 10h2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <div id="live-tcp-pill" class="tcp-pill mono" hidden title="Posição ao vivo do TCP na Base do robô (mm)">
+        <span class="tcp-dot" aria-hidden="true"></span>
+        <span id="live-tcp-text">X — · Y — · Z —</span>
+      </div>
+      <div id="robot-pill" class="status-pill offline" role="status" title="Conexão com o HCR-14">
+        <span class="pill-dot" aria-hidden="true"></span><span id="robot-pill-text">Conectando…</span>
+      </div>
+      <button id="btn-settings" type="button" class="tb-btn settings-btn" aria-expanded="false" aria-controls="settings" title="Plano de trabalho, velocidades, pistola e ponte">
+        <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><circle cx="10" cy="10" r="2.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10 2.5v2.2M10 15.3v2.2M2.5 10h2.2M15.3 10h2.2M4.7 4.7l1.6 1.6M13.7 13.7l1.6 1.6M4.7 15.3l1.6-1.6M13.7 6.3l1.6-1.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        <span class="btn-settings-lbl">Configuração</span>
+      </button>
+      <span class="sep-v safety-sep" aria-hidden="true"></span>
+      <button id="btn-estop" type="button" class="estop-btn" title="Parada por software: interrompe a sequência e desliga a Makita. Para parada IMEDIATA use o E-STOP físico do Teach Pendant.">
+        <svg viewBox="0 0 14 14" width="10" height="10" aria-hidden="true"><rect x="2" y="2" width="10" height="10" rx="1.5" fill="currentColor"/></svg>
+        PARAR
+      </button>
+    </div>
+  </header>
+
+  <!-- ============================== ÁREA DE TRABALHO (3 PAINÉIS REDIMENSIONÁVEIS) ============================== -->
+  <div id="workspace" class="workspace">
+    <!-- ============================== SEQUÊNCIA & CAM (ESQUERDA) ============================== -->
+    <aside id="rail-left" class="sidebar rail" aria-label="Peça, juntas e sequência">
+      <div class="side-head">
+        <span class="side-title">CAM &amp; Sequência</span>
+        <div class="side-head-acts">
+          <button id="btn-clear" type="button" class="tiny-btn quiet" title="Remover todas as etapas da sequência">Limpar</button>
+          <button id="left-collapse" type="button" class="icon-btn quiet rail-collapse-btn" title="Recolher painel esquerdo" aria-label="Recolher painel esquerdo">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M10 3.5L5.5 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <label class="makita-master" title="Liga a pistola Makita automaticamente em cada forma ou junta (ajustável no inspetor)">
+        <input id="makita-master" type="checkbox" />
+        <span class="switch" aria-hidden="true"></span>
+        <span class="mm-text">Selante (Makita)</span>
+      </label>
+
+      <div class="rail-tabs" role="tablist" aria-label="Modo do painel esquerdo">
+        <button id="ltab-cam" type="button" role="tab" aria-selected="false" aria-controls="lpane-cam" class="rail-tab"><span>Peça</span><span id="ltab-cam-badge" class="tab-count" hidden>0</span></button>
+        <button id="ltab-seq" type="button" role="tab" aria-selected="true" aria-controls="lpane-seq" class="rail-tab active"><span>Trajeto</span><span id="ltab-seq-badge" class="tab-count" hidden>0</span></button>
+      </div>
+
+      <!-- Painel CAM (CAD + Visão) -->
+      <div id="lpane-cam" class="rail-pane cam-panel" role="tabpanel" aria-labelledby="ltab-cam" hidden>
+        <!-- Estado A: Nenhuma peça/foto carregada -->
+        <div id="cam-empty-state" class="cam-box">
+          <div class="seg wide" id="cam-source-seg" role="group" aria-label="Origem da peça">
+            <button type="button" data-src="cad" class="active" aria-pressed="true">Arquivo CAD</button>
+            <button type="button" data-src="vision" aria-pressed="false">Foto</button>
+          </div>
+
+          <div id="cam-cad-box" class="cam-box">
+            <input id="cad-file-input" type="file" accept=".obj,.stl,.step,.stp" multiple hidden />
+            <button id="btn-cad-import" type="button" class="primary-btn full">Abrir arquivo CAD (.obj / .stl)</button>
+            <div class="cam-subhead">Ou testar um exemplo</div>
+            <div id="cam-demo-list" class="cam-demo-list"></div>
+          </div>
+
+          <div id="cam-vis-box" class="cam-box" hidden>
+            <input id="vis-file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+            <button id="btn-vis-import" type="button" class="primary-btn full">Abrir foto da bancada</button>
+            <button id="btn-vis-demo" type="button" class="ghost-btn full">Testar foto demo (ArUco)</button>
+          </div>
+        </div>
+
+        <!-- Estado B: Peça ou Foto carregada -->
+        <div id="cam-loaded-state" class="cam-box" hidden>
+          <div id="cam-active-bar" class="cam-active-bar">
+            <span id="cam-active-title" class="cam-active-title"></span>
+            <button id="btn-scene-clear" type="button" class="tiny-btn cam-clear-btn" title="Remover peça/foto e suas juntas">Trocar / Limpar</button>
+          </div>
+
+          <div id="vis-calib-badge" class="cam-calib-badge" hidden></div>
+          <div id="cam-part-chips" class="part-chips" hidden></div>
+
+          <div id="cam-seams-section" class="cam-section">
+            <div class="cam-seams-head">
+              <span class="cam-subhead">Onde selar</span>
+              <span id="cam-seams-count" class="cam-count-lbl">0 selecionadas</span>
+            </div>
+            <p class="hint cam-tight-hint">Clique na peça 3D ou marque:</p>
+            <div class="cam-btn-row">
+              <button id="btn-seams-all-top" type="button" class="tiny-btn">Todas</button>
+              <button id="btn-seams-none" type="button" class="tiny-btn">Nenhuma</button>
+              <button id="btn-seams-opt" type="button" class="tiny-btn" hidden title="Reordena juntas selecionadas para menor deslocamento">Otimizar</button>
+              <button id="btn-seams-restore" type="button" class="tiny-btn" hidden title="Mostrar novamente as juntas removidas">Restaurar</button>
+            </div>
+            <div id="cam-seams-list" class="cam-seams-list"></div>
+          </div>
+
+          <button id="btn-cam-sim" type="button" class="primary-btn full" disabled>▶ Simular selagem</button>
+
+          <details id="cam-advanced-details" class="cam-details">
+            <summary>Peças, posição e filtros</summary>
+            <div class="cam-details-body">
+              <div id="cam-parts-section" class="cam-section" hidden>
+                <div class="cam-subhead">Peças</div>
+                <div id="cam-parts-list" class="cam-parts-list"></div>
+              </div>
+
+              <div id="cam-place-box" class="cam-subbox" hidden>
+                <div class="cam-subhead">Posição na mesa</div>
+                <div class="cam-btn-row">
+                  <button id="btn-place-ground" type="button" class="tiny-btn">Apoiar Z=0</button>
+                  <button id="btn-place-center" type="button" class="tiny-btn">Centralizar</button>
+                  <select id="cad-scale" class="cam-select" aria-label="Unidade do arquivo CAD">
+                    <option value="1" selected>mm</option>
+                    <option value="1000">m → mm</option>
+                  </select>
+                </div>
+                <div class="grid-2">
+                  <label for="place-dx">X<span class="num-wrap"><input id="place-dx" type="number" step="5" value="0" /><span class="num-unit">mm</span></span></label>
+                  <label for="place-dy">Y<span class="num-wrap"><input id="place-dy" type="number" step="5" value="0" /><span class="num-unit">mm</span></span></label>
+                  <label for="place-dz">Z<span class="num-wrap"><input id="place-dz" type="number" step="1" value="0" /><span class="num-unit">mm</span></span></label>
+                  <label for="place-rz">Girar Z<span class="num-wrap"><input id="place-rz" type="number" step="15" value="0" /><span class="num-unit">°</span></span></label>
+                </div>
+                <button id="btn-place-apply" type="button" class="ghost-btn full">Aplicar posição</button>
+              </div>
+
+              <div id="cam-detect-box" class="cam-subbox" hidden>
+                <div class="cam-subhead">Detecção de juntas</div>
+                <div class="grid-2">
+                  <label for="det-gap">Folga máx.<span class="num-wrap"><input id="det-gap" type="number" min="0.2" max="25" step="0.5" value="2.5" /><span class="num-unit">mm</span></span></label>
+                  <label for="det-minlen">Comp. mín.<span class="num-wrap"><input id="det-minlen" type="number" min="2" max="200" step="2" value="12" /><span class="num-unit">mm</span></span></label>
+                </div>
+                <label class="check" for="det-show-hidden"><input id="det-show-hidden" type="checkbox" /> Mostrar juntas ocultas / inferiores</label>
+                <button id="btn-redetect" type="button" class="ghost-btn full">Redetectar juntas</button>
+              </div>
+
+              <div id="cam-vis-opts-box" class="cam-subbox" hidden>
+                <div class="cam-subhead">Calibração &amp; imagem</div>
+                <div class="grid-3">
+                  <label for="vis-aruco-mm">ArUco<span class="num-wrap"><input id="vis-aruco-mm" type="number" min="10" max="300" step="5" value="50" /><span class="num-unit">mm</span></span></label>
+                  <label for="vis-width-mm">Larg.<span class="num-wrap"><input id="vis-width-mm" type="number" min="50" max="1500" step="10" value="300" /><span class="num-unit">mm</span></span></label>
+                  <label for="vis-thresh-c">Contr.<span class="num-wrap"><input id="vis-thresh-c" type="number" min="2" max="30" step="1" value="8" /><span class="num-unit">C</span></span></label>
+                </div>
+                <button id="btn-vis-redetect" type="button" class="ghost-btn full">Reprocessar foto</button>
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <!-- Painel Sequência (original) -->
+      <div id="lpane-seq" class="rail-pane" role="tabpanel" aria-labelledby="ltab-seq">
+        <div id="seq-list" class="seq-list" aria-live="polite"></div>
+
+        <button id="btn-add" type="button" class="add-btn">
+          <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          Adicionar forma ou ação
+        </button>
+
+        <details id="rail-more" class="rail-more">
+          <summary class="rail-more-sum">
+            <span>Mais: repetir e comandos</span>
+            <span id="rail-more-badge" class="rail-more-badge" hidden>×1</span>
+          </summary>
+          <div class="rail-more-body">
+            <div class="loop-box">
+              <div class="loop-row">
+                <svg viewBox="0 0 20 20" width="15" height="15" class="loop-ico" aria-hidden="true"><path d="M4 9a6 6 0 0 1 10.5-4M16 11a6 6 0 0 1-10.5 4M14.5 2v3h-3M5.5 18v-3h3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <label class="loop-label" for="loop-count">Repetir sequência</label>
+                <div class="stepper">
+                  <button type="button" data-loop="-1" aria-label="Diminuir repetições da sequência">−</button>
+                  <input id="loop-count" type="number" min="1" max="100" step="1" aria-label="Número de repetições da sequência" />
+                  <button type="button" data-loop="1" aria-label="Aumentar repetições da sequência">+</button>
+                </div>
+                <span class="loop-x" aria-hidden="true">×</span>
+              </div>
+              <details id="loop-more" class="more">
+                <summary>Deslocar a cada volta</summary>
+                <div class="grid-3">
+                  <label for="loop-dx">X<span class="num-wrap"><input id="loop-dx" type="number" step="any" /><span class="num-unit">mm</span></span></label>
+                  <label for="loop-dy">Y<span class="num-wrap"><input id="loop-dy" type="number" step="any" /><span class="num-unit">mm</span></span></label>
+                  <label for="loop-dz">Z<span class="num-wrap"><input id="loop-dz" type="number" step="any" /><span class="num-unit">mm</span></span></label>
+                </div>
+                <p class="hint">Z &gt; 0 sobe a cada volta (ex.: camadas de selante).</p>
+              </details>
+            </div>
+
+            <form id="cmd-form" class="cmd-form" autocomplete="off">
+              <span class="cmd-prompt" aria-hidden="true">&gt;</span>
+              <input id="cmd-input" type="text" spellcheck="false" aria-label="Atalho de comando para adicionar forma" placeholder="Circulo(0,0,45) · Retangulo(0,0,90,60)" />
+            </form>
+            <div id="cmd-error" class="cmd-error" role="alert" hidden></div>
+          </div>
+        </details>
+      </div>
+    </aside>
+
+    <!-- ALÇA REDIMENSIONÁVEL ESQUERDA -->
+    <div id="resizer-left" class="resizer resizer-left" role="separator" aria-orientation="vertical" aria-label="Redimensionar painel de sequência" aria-controls="rail-left" aria-valuemin="200" aria-valuemax="420" aria-valuenow="256" tabindex="0" title="Arraste para redimensionar (duplo clique restaura)"></div>
+
+    <!-- ============================== VISTA 3D (CENTRO) ============================== -->
+    <main class="stage">
+      <canvas id="view3d-gl" class="view3d-gl" aria-hidden="true"></canvas>
+      <canvas id="view3d" tabindex="0" aria-label="Vista 3D da trajetória"></canvas>
+
+      <div class="view-tools">
+        <button id="left-reopen" type="button" class="fab panel-reopen" hidden title="Abrir painel esquerdo (Sequência)" aria-label="Abrir sequência">
+          <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M6 3.5L10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Sequência</span>
+        </button>
+
+        <div class="tool-group" role="group" aria-label="Vista da câmera">
+          <button id="v-3d" type="button" class="active" aria-pressed="true" title="Vista 3D (arraste para girar)">3D</button>
+          <button id="v-top" type="button" aria-pressed="false" title="Vista de cima (T)">Cima</button>
+          <button id="v-side" type="button" aria-pressed="false" title="Vista lateral">Lado</button>
+          <span class="tg-sep" aria-hidden="true"></span>
+          <button id="v-fit" type="button" title="Enquadrar tudo (F)">Enquadrar</button>
+        </div>
+
+        <div class="tool-group" role="group" aria-label="Ferramentas da vista 3D">
+          <button id="v-robot" type="button" class="toggle active" aria-pressed="true" title="Mostrar/ocultar o HCR-14 animado (ilustrativo; caminho em escala real)">Robô</button>
+          <button id="v-seams" type="button" class="toggle active" aria-pressed="true" title="Mostrar/ocultar juntas candidatas detectadas no 3D">Juntas</button>
+          <button id="v-travel" type="button" class="toggle" aria-pressed="false" title="Mostrar/ocultar trajetória no ar entre uma figura e outra">No ar</button>
+          <button id="v-axes" type="button" class="toggle active" aria-pressed="true" title="Mostrar ou ocultar a base ortonormal X, Y, Z">Eixos</button>
+          <button id="v-snap" type="button" class="toggle active" aria-pressed="true" title="Ímã 5 mm: ao arrastar formas paramétricas no 3D, encaixa de 5 em 5 mm e 5 em 5° (segure Alt para livre)">Ímã</button>
+          <button id="v-draw" type="button" class="toggle" aria-pressed="false" title="Desenhar caminho livre clicando no plano">Desenhar</button>
+          <span class="tg-sep" aria-hidden="true"></span>
+          <button id="v-points" type="button" class="toggle icon-only" aria-pressed="false" title="Mostrar pontos no 3D e abrir aba Pontos" aria-label="Mostrar pontos no 3D">
+            <svg viewBox="0 0 18 18" width="14" height="14" aria-hidden="true"><circle cx="4.5" cy="13.5" r="1.8" fill="currentColor"/><circle cx="9" cy="6.5" r="1.8" fill="currentColor"/><circle cx="13.8" cy="11.5" r="1.8" fill="currentColor"/><path d="M4.5 13.5L9 6.5l4.8 5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2 2"/></svg>
+          </button>
+        </div>
+
+        <button id="inspector-reopen" type="button" class="fab panel-reopen insp-reopen" hidden title="Abrir painel direito (Propriedades e Pontos)" aria-label="Abrir inspetor">
+          <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M10 3.5L5.5 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Inspetor</span>
+        </button>
+      </div>
+
+      <div id="draw-banner" class="draw-banner" role="status" hidden>
+        Clique no plano para marcar pontos (<strong id="draw-count">0</strong>)
+        <button id="draw-finish" type="button" class="ghost-btn">Concluir (Enter)</button>
+        <button id="draw-cancel" type="button" class="tiny-btn">Cancelar (Esc)</button>
+      </div>
+
+      <div id="job-banner" class="job-banner" role="status" hidden>
+        <div class="job-row"><span class="spinner" aria-hidden="true"></span><span id="job-text">Executando…</span></div>
+        <div class="job-bar"><i id="job-progress"></i></div>
+      </div>
+
+      <div class="stage-footer">
+        <div class="legend" aria-label="Legenda da trajetória">
+          <span><i class="sw sw-seal" aria-hidden="true"></i>Na peça</span>
+          <span><i class="sw sw-cand" aria-hidden="true"></i>Candidata</span>
+          <span><i class="sw sw-mk" aria-hidden="true"></i>Selante</span>
+          <span><i class="sw sw-air" aria-hidden="true"></i>No ar</span>
+          <span><i class="sw sw-safe" aria-hidden="true"></i>Limite</span>
+          <span><i class="sw sw-tcp" aria-hidden="true"></i>Robô</span>
+        </div>
+        <div class="hint-wrap">
+          <button id="hint-trigger" type="button" class="hint-trigger" aria-label="Controles da câmera 3D" aria-describedby="hint-bar">?</button>
+          <div id="hint-bar" class="hint-bar" role="tooltip">Arrastar: girar · Shift: mover · Scroll: zoom</div>
+        </div>
+      </div>
+
+      <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+    </main>
+
+    <!-- ALÇA REDIMENSIONÁVEL DIREITA -->
+    <div id="resizer-right" class="resizer resizer-right" role="separator" aria-orientation="vertical" aria-label="Redimensionar painel inspetor" aria-controls="inspector" aria-valuemin="220" aria-valuemax="460" aria-valuenow="300" tabindex="0" title="Arraste para redimensionar (duplo clique restaura)"></div>
+
+    <!-- ============================== INSPETOR CONTEXTUAL (DIREITA) ============================== -->
+    <aside id="inspector" class="inspector" aria-label="Inspetor de propriedades e pontos">
+      <div class="insp-head">
+        <div class="insp-tabs" role="tablist" aria-label="Abas do inspetor">
+          <button id="tab-props" type="button" role="tab" aria-selected="true" aria-controls="pane-props" class="insp-tab active">Propriedades</button>
+          <button id="tab-points" type="button" role="tab" aria-selected="false" aria-controls="pane-points" class="insp-tab">Pontos <span id="tab-points-count" class="tab-count" hidden>0</span></button>
+        </div>
+        <button id="inspector-collapse" type="button" class="icon-btn quiet insp-collapse-btn" title="Recolher inspetor" aria-label="Recolher inspetor">
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3.5L10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+
+      <div id="pane-props" class="insp-pane" role="tabpanel" aria-labelledby="tab-props">
+        <div id="inspector-body" class="inspector-body"></div>
+      </div>
+
+      <div id="pane-points" class="insp-pane" role="tabpanel" aria-labelledby="tab-points" hidden>
+        <section id="points-panel" class="points-panel">
+          <div class="pp-head">
+            <strong id="pp-title">Pontos</strong>
+            <button id="pp-csv" type="button" class="tiny-btn" title="Baixar todos os pontos em CSV">Exportar CSV</button>
+          </div>
+          <div class="pp-sub" id="pp-sub"></div>
+          <div class="pp-table-wrap">
+            <table class="pp-table">
+              <thead><tr><th>#</th><th>X</th><th>Y</th><th>Z</th><th aria-label="Selante"></th></tr></thead>
+              <tbody id="pp-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </aside>
+
+    <!-- ============================== DRAWER CONFIGURAÇÃO (COM ABAS) ============================== -->
+    <div id="settings-backdrop" class="drawer-backdrop" hidden></div>
+    <section id="settings" class="drawer" hidden aria-label="Configuração">
+      <div class="drawer-head">
+        <strong>Configuração</strong>
+        <button id="settings-close" type="button" class="tiny-btn">Fechar</button>
+      </div>
+      <div class="cfg-tabs" role="tablist" aria-label="Categorias de configuração">
+        <button id="cfg-tab-frame" type="button" role="tab" aria-selected="true" aria-controls="cfg-pane-frame" data-cfg-tab="frame" class="cfg-tab active">Peça</button>
+        <button id="cfg-tab-tool" type="button" role="tab" aria-selected="false" aria-controls="cfg-pane-tool" data-cfg-tab="tool" class="cfg-tab">Bico &amp; Makita</button>
+        <button id="cfg-tab-speed" type="button" role="tab" aria-selected="false" aria-controls="cfg-pane-speed" data-cfg-tab="speed" class="cfg-tab">Velocidade</button>
+        <button id="cfg-tab-bridge" type="button" role="tab" aria-selected="false" aria-controls="cfg-pane-bridge" data-cfg-tab="bridge" class="cfg-tab">Ponte</button>
+        <button id="cfg-tab-json" type="button" role="tab" aria-selected="false" aria-controls="cfg-pane-json" data-cfg-tab="json" class="cfg-tab">JSON</button>
+      </div>
+      <div class="drawer-body frame-local_2d">
+        <!-- Aba 1: Peça & Plano -->
+        <div id="cfg-pane-frame" class="cfg-pane" role="tabpanel" aria-labelledby="cfg-tab-frame">
+          <div class="group">
+            <div class="group-title">
+              <span>Onde fica a peça</span>
+              <button id="btn-capture-tcp" type="button" class="link-btn" title="Usa a posição atual do robô como referência do plano">Usar posição do robô</button>
+            </div>
+            <div class="seg wide" id="frame-mode" role="group" aria-label="Modo do plano de trabalho">
+              <button type="button" data-mode="local_2d" aria-pressed="true">Mesa horizontal</button>
+              <button type="button" data-mode="plane_6d" aria-pressed="false">Plano inclinado</button>
+              <button type="button" data-mode="base" aria-pressed="false">Base do robô</button>
+            </div>
+            <p class="hint" id="frame-hint"></p>
+            <div class="grid-3 frame-origin-grid">
+              <label class="frame-xy" for="f-x">Origem X<span class="num-wrap"><input id="f-x" type="number" step="any" /><span class="num-unit">mm</span></span></label>
+              <label class="frame-xy" for="f-y">Origem Y<span class="num-wrap"><input id="f-y" type="number" step="any" /><span class="num-unit">mm</span></span></label>
+              <label for="f-z">Altura Z<span class="num-wrap"><input id="f-z" type="number" step="any" /><span class="num-unit">mm</span></span></label>
+            </div>
+            <div class="grid-3 frame-rot-grid" id="frame-rot">
+              <label class="rot6d" for="f-rx">Incl. Rx<span class="num-wrap"><input id="f-rx" type="number" min="-360" max="360" step="any" /><span class="num-unit">°</span></span></label>
+              <label class="rot6d" for="f-ry">Incl. Ry<span class="num-wrap"><input id="f-ry" type="number" min="-360" max="360" step="any" /><span class="num-unit">°</span></span></label>
+              <label class="rz" for="f-rz">Girar Rz<span class="num-wrap"><input id="f-rz" type="number" min="-360" max="360" step="any" /><span class="num-unit">°</span></span></label>
+            </div>
+            <p class="hint warn rot6d-hint">⚠ Plano inclinado usa Euler ZYX (Rz·Ry·Rx). Confirme a convenção no Teach Pendant antes do 1º ensaio.</p>
+          </div>
+        </div>
+
+        <!-- Aba 2: Ferramenta & Pistola -->
+        <div id="cfg-pane-tool" class="cfg-pane" role="tabpanel" aria-labelledby="cfg-tab-tool" hidden>
+          <div class="group">
+            <div class="group-title"><span>Ferramenta (bico)</span></div>
+            <div class="grid-3">
+              <label for="f-tcprx">TCP Rx<span class="num-wrap"><input id="f-tcprx" type="number" min="-360" max="360" step="any" /><span class="num-unit">°</span></span></label>
+              <label for="f-tcpry">TCP Ry<span class="num-wrap"><input id="f-tcpry" type="number" min="-360" max="360" step="any" /><span class="num-unit">°</span></span></label>
+              <label for="f-tcprz">TCP Rz<span class="num-wrap"><input id="f-tcprz" type="number" min="-360" max="360" step="any" /><span class="num-unit">°</span></span></label>
+            </div>
+            <label class="check" for="f-rottcp"><input id="f-rottcp" type="checkbox" /> Bico acompanha a inclinação do plano</label>
+            <label class="field-stack" for="f-tool">Comprimento flange → ponta do bico
+              <span class="num-wrap"><input id="f-tool" type="number" min="0" max="800" step="any" /><span class="num-unit">mm</span></span>
+            </label>
+            <p class="hint" id="kin-hint">Ajusta o comprimento do bico no desenho 3D e no diagnóstico do modelo cinemático real (alcance 1425 mm).</p>
+          </div>
+
+          <div class="group">
+            <div class="group-title"><span>Pistola Makita</span></div>
+            <div class="grid-3">
+              <label for="p-pin">Pino DO<span class="num-wrap"><input id="p-pin" type="number" min="0" max="15" step="1" /><span class="num-unit">DO</span></span></label>
+              <label for="p-prepress">Pré-pressão<span class="num-wrap"><input id="p-prepress" type="number" min="0" max="5" step="any" /><span class="num-unit">s</span></span></label>
+              <label for="p-cutoff">Desliga aos<span class="num-wrap"><input id="p-cutoff" type="number" min="50" max="100" step="any" /><span class="num-unit">%</span></span></label>
+            </div>
+            <p class="hint" id="p-pin-hint"></p>
+            <p class="hint">A pistola desliga antes do fim (ex.: 90%) e o bico termina devagar para não escorrer.</p>
+          </div>
+        </div>
+
+        <!-- Aba 3: Velocidade & Curva -->
+        <div id="cfg-pane-speed" class="cfg-pane" role="tabpanel" aria-labelledby="cfg-tab-speed" hidden>
+          <div class="group">
+            <div class="group-title"><span>Velocidade &amp; Curva</span></div>
+            <div class="grid-2">
+              <label for="p-vel">Aplicando<span class="num-wrap"><input id="p-vel" type="number" min="1" max="250" step="any" /><span class="num-unit">mm/s</span></span></label>
+              <label for="p-appr-vel">No ar<span class="num-wrap"><input id="p-appr-vel" type="number" min="5" max="250" step="any" /><span class="num-unit">mm/s</span></span></label>
+              <label for="p-acc">Aceleração<span class="num-wrap"><input id="p-acc" type="number" min="10" max="500" step="any" /><span class="num-unit">mm/s²</span></span></label>
+              <label for="p-blend">Suavização cantos<span class="num-wrap"><input id="p-blend" type="number" min="0" max="20" step="any" placeholder="auto" /><span class="num-unit">mm</span></span></label>
+            </div>
+            <label class="range-label" for="p-chord">
+              <span class="range-head"><span>Precisão da curva</span><b id="p-chord-val" class="mono"></b></span>
+              <input id="p-chord" type="range" min="0.05" max="2" step="0.05" />
+              <span class="range-ends"><span>mais fiel</span><span>menos pontos</span></span>
+            </label>
+          </div>
+
+          <div class="group">
+            <div class="group-title"><span>Entre formas</span></div>
+            <label class="check" for="p-auto-z"><input id="p-auto-z" type="checkbox" /> Subir entre formas (aproximação e recuo pelo ar)</label>
+            <label class="field-stack" for="p-appr-z">Altura de segurança
+              <span class="num-wrap"><input id="p-appr-z" type="number" min="0" max="300" step="any" /><span class="num-unit">mm</span></span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Aba 4: Ponte & Robô -->
+        <div id="cfg-pane-bridge" class="cfg-pane" role="tabpanel" aria-labelledby="cfg-tab-bridge" hidden>
+          <div class="group">
+            <div class="group-title"><span>Ponte &amp; Teach Pendant</span></div>
+            <div class="grid-2">
+              <label for="rt-speed">Speed do Pendant<span class="num-wrap"><input id="rt-speed" type="number" min="1" max="100" step="any" /><span class="num-unit">%</span></span></label>
+              <label for="rt-batch">Poses por lote (0 ou 2–16)<span class="num-wrap"><input id="rt-batch" type="number" min="0" max="16" step="1" /><span class="num-unit">pts</span></span></label>
+            </div>
+            <p class="hint warn" id="rt-dirty-hint" hidden>⚠ Alterações pendentes — clique em “Atualizar ponte” para aplicar.</p>
+            <button id="btn-apply-rt" type="button" class="ghost-btn full">Atualizar ponte</button>
+            <p class="hint" id="rt-latency"></p>
+          </div>
+        </div>
+
+        <!-- Aba 5: JSON -->
+        <div id="cfg-pane-json" class="cfg-pane" role="tabpanel" aria-labelledby="cfg-tab-json" hidden>
+          <div class="group json-group">
+            <div class="group-title">
+              <label for="json-editor">JSON da receita</label>
+            </div>
+            <textarea id="json-editor" class="json-editor" spellcheck="false" aria-label="Editor JSON da receita"></textarea>
+            <div class="row-end">
+              <span id="json-status" class="hint" role="status"></span>
+              <button id="btn-apply-json" type="button" class="primary-btn">Aplicar JSON</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- ============================== LINHA DO TEMPO + AÇÕES ============================== -->
+  <footer class="bottombar">
+    <div class="timeline">
+      <button id="tl-play" type="button" class="play-btn" title="Simular (Espaço)" aria-label="Simular">
+        <svg id="tl-play-ico" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 2.5l9 5.5-9 5.5z" fill="currentColor"/></svg>
+      </button>
+      <input id="tl-scrub" type="range" min="0" max="1000" value="0" aria-label="Posição da simulação" />
+      <span id="tl-time" class="mono">0.0 / 0.0 s</span>
+      <select id="tl-speed" aria-label="Velocidade da simulação" title="Velocidade da simulação">
+        <option value="1">1×</option>
+        <option value="2">2×</option>
+        <option value="5" selected>5×</option>
+        <option value="10">10×</option>
+      </select>
+      <span id="tl-caption" class="tl-caption">Pressione ▶ para simular</span>
+    </div>
+
+    <div class="actions">
+      <div class="metrics">
+        <span id="m-valid" class="valid-pill ok" role="status">Pronto</span>
+        <span id="m-length" class="metric"></span>
+        <span id="m-time" class="metric"></span>
+      </div>
+      <div class="flow">
+        <button id="btn-sim" type="button" class="flow-btn"><b>1</b> Simular</button>
+        <span class="flow-arrow" aria-hidden="true">›</span>
+        <button id="btn-arm" type="button" class="flow-btn"><b>2</b> <span id="btn-arm-label">Armar</span></button>
+        <span class="flow-arrow" aria-hidden="true">›</span>
+        <button id="btn-run" type="button" class="flow-btn run" disabled><b>3</b> <span id="btn-run-label">Executar</span></button>
+      </div>
+    </div>
+  </footer>
+
+  <!-- ============================== MODAIS ============================== -->
+  <div id="modal" class="modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <h3 id="modal-title"></h3>
+      <div id="modal-body"></div>
+      <div class="modal-actions">
+        <button id="modal-cancel" type="button" class="ghost-btn">Cancelar</button>
+        <button id="modal-ok" type="button" class="primary-btn">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="palette" class="modal" hidden>
+    <div class="modal-card palette-card" role="dialog" aria-modal="true" aria-labelledby="palette-title">
+      <div class="pal-head"><h3 id="palette-title">Adicionar à sequência</h3><button id="palette-close" type="button" class="tiny-btn">Fechar</button></div>
+      <div class="pal-section">Formas</div>
+      <div id="pal-shapes" class="pal-grid"></div>
+      <div class="pal-section">Ações</div>
+      <div id="pal-actions" class="pal-grid small"></div>
+    </div>
+  </div>
+
+  <div id="auth-modal" class="modal auth-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+      <h3 id="auth-modal-title">Autenticação da ponte</h3>
+      <p>Esta página foi aberta fora do <code>127.0.0.1</code>. Informe o <code>auth_token</code> de <code>bridge_settings.json</code>.</p>
+      <form id="auth-form" autocomplete="off">
+        <label class="field-stack" for="auth-token-input">Token de acesso
+          <input id="auth-token-input" type="password" placeholder="Token…" autocomplete="off" />
+        </label>
+        <div class="modal-actions"><button id="btn-auth-submit" type="submit" class="primary-btn">Conectar</button></div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="/assets/kinematics.js"></script>
+  <script src="/assets/mesh_gl.js"></script>
+  <script src="/assets/app.js"></script>
+</body>
+</html>

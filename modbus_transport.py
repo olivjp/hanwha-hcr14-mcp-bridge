@@ -89,6 +89,14 @@ def _configure_low_latency_socket(sock: socket.socket, timeout_s: float) -> None
         pass
 
 
+class CommandAborted(RuntimeError):
+    """O comando não foi publicado porque o evento de abort (E-STOP/disarm) já estava setado."""
+
+
+class ChannelBusyError(RuntimeError):
+    """O canal MB_CMD está ocupado por outro handshake em voo (lock não obtido no prazo)."""
+
+
 class ModbusError(RuntimeError):
     """Erro de protocolo ou exceção Modbus."""
 
@@ -241,9 +249,12 @@ class ModbusTCPClient:
                     "joint_temps_c": temps,
                     "telemetry_mode": "single_rtt_bulk",
                 }
-            except (ModbusError, OSError, ConnectionError, TimeoutError):
-                # Fallback automático e permanente se o controlador rejeitar ou fechar socket em leitura contígua 300..405
+            except ModbusError:
+                # Fallback automático e permanente se o controlador rejeitar leitura contígua 300..405
                 self._bulk_telemetry_supported = False
+                self.close()
+            except (OSError, ConnectionError, TimeoutError):
+                # Em queda transitória de socket/Wi-Fi, fecha o socket e usa 3 leituras só nesta chamada
                 self.close()
 
         return {
@@ -500,8 +511,15 @@ class ModbusRobotHub:
         # 0/1 = protocolo v1 (1 pose por handshake); 2..16 = MOVE_L_BATCH (exige sinal MB_BATCH no Rodi)
         self.batch_max_poses = max(0, min(int(batch_max_poses), BATCH_MAX_POSES))
         self._seq_lock = threading.Lock()
+        # MB_CMD é uma caixa de correio ÚNICA lida pelo Rodi: um handshake por vez (publish ->
+        # wait ACK -> reset em timeout). Sem isto, um /stop concorrente sobrescreve o comando em
+        # voo e o reset por timeout de um apaga o comando do outro (inclusive o Makita OFF).
+        self._cmd_lock = threading.Lock()
         # Inicia em faixa pseudo-aleatória (100..25000) para evitar colisão pós-restart do bridge
         self._seq = random.randint(100, 25000)
+
+    def channel_busy(self) -> bool:
+        return self._cmd_lock.locked()
 
     def start(self) -> None:
         self.cmd_server.start()
@@ -595,22 +613,37 @@ class ModbusRobotHub:
             pass
         return regs
 
-    def execute_step(self, step: Dict[str, Any], timeout_s: Optional[float] = None) -> Dict[str, Any]:
+    def execute_step(
+        self,
+        step: Dict[str, Any],
+        timeout_s: Optional[float] = None,
+        abort_event: Optional[threading.Event] = None,
+        lock_timeout_s: Optional[float] = None,
+    ) -> Dict[str, Any]:
         cmd = str(step["cmd"]).upper()
         if cmd == "GET_POSE":
             return {"ok": True, "cmd": "GET_POSE", **self.read_telemetry()}
 
-        # WAIT gerenciado no lado Python (Rodi ES5 v3.003 não possui função nativa wait() em script)
+        # WAIT gerenciado no lado Python (Rodi ES5 v3.003 não possui função nativa wait() em script).
+        # Interrompível: E-STOP/disarm acordam a espera imediatamente.
         if cmd == "WAIT":
             seconds = float(step["seconds"])
-            time.sleep(seconds)
+            if abort_event is not None:
+                if abort_event.wait(seconds):
+                    raise CommandAborted("WAIT interrompido por E-STOP/disarm.")
+            else:
+                time.sleep(seconds)
             return {"ok": True, "cmd": "WAIT", "waited_s": seconds, "handled_by": "python_bridge"}
 
-        seq = self._next_seq()
-        regs = self._encode_step_registers(seq, step)
-        return self._handshake(cmd, seq, regs, None, timeout_s)
+        regs_builder = lambda seq: self._encode_step_registers(seq, step)  # noqa: E731
+        return self._handshake(cmd, regs_builder, None, timeout_s, abort_event, lock_timeout_s)
 
-    def execute_batch(self, steps: List[Dict[str, Any]], timeout_s: Optional[float] = None) -> Dict[str, Any]:
+    def execute_batch(
+        self,
+        steps: List[Dict[str, Any]],
+        timeout_s: Optional[float] = None,
+        abort_event: Optional[threading.Event] = None,
+    ) -> Dict[str, Any]:
         """Envia 2..BATCH_MAX_POSES passos MOVE_L com mesmos vel/acc/blend num único handshake (cmd=6).
 
         O Rodi executa as poses em sequência com blend nas intermediárias e `precisely` na última,
@@ -629,25 +662,58 @@ class ModbusRobotHub:
             if float(st["vel_mm_s"]) != vel or float(st.get("acc_mm_s2", 500.0)) != acc:
                 raise ValueError("Todos os passos de um MOVE_L_BATCH devem ter o mesmo vel_mm_s/acc_mm_s2.")
 
-        seq = self._next_seq()
-        regs = [0] * CMD_REG_COUNT
-        regs[0] = int16_to_uint16(seq)
-        regs[1] = int16_to_uint16(CMD_CODES["MOVE_L_BATCH"])
-        regs[2] = int16_to_uint16(n)
-        regs[8] = int16_to_uint16(round(vel))
-        regs[9] = int16_to_uint16(round(acc))
-        regs[10] = int16_to_uint16(round(blend * 10.0))
-        batch_regs = [int16_to_uint16(seq)]
+        pose_regs: List[int] = []
         for st in steps:
             p = st["pose"]
-            batch_regs.extend(
+            pose_regs.extend(
                 int16_to_uint16(round(float(p[k]) * 10.0)) for k in ("x", "y", "z", "rx", "ry", "rz")
             )
-        res = self._handshake("MOVE_L_BATCH", seq, regs, batch_regs, timeout_s)
+
+        def _build(seq: int) -> tuple:
+            regs = [0] * CMD_REG_COUNT
+            regs[0] = int16_to_uint16(seq)
+            regs[1] = int16_to_uint16(CMD_CODES["MOVE_L_BATCH"])
+            regs[2] = int16_to_uint16(n)
+            regs[8] = int16_to_uint16(round(vel))
+            regs[9] = int16_to_uint16(round(acc))
+            regs[10] = int16_to_uint16(round(blend * 10.0))
+            return regs, [int16_to_uint16(seq)] + pose_regs
+
+        res = self._handshake("MOVE_L_BATCH", _build, None, timeout_s, abort_event, None, batched=True)
         res["batch_size"] = n
         return res
 
     def _handshake(
+        self,
+        cmd: str,
+        build: Any,
+        batch_regs: Optional[List[int]],
+        timeout_s: Optional[float],
+        abort_event: Optional[threading.Event] = None,
+        lock_timeout_s: Optional[float] = None,
+        batched: bool = False,
+    ) -> Dict[str, Any]:
+        if lock_timeout_s is None:
+            acquired = self._cmd_lock.acquire()
+        else:
+            acquired = self._cmd_lock.acquire(timeout=max(0.0, lock_timeout_s))
+        if not acquired:
+            raise ChannelBusyError(f"Canal MB_CMD ocupado por outro handshake (cmd={cmd}).")
+        try:
+            # Checagem de abort SOB o lock: entre o teste e a publicação ninguém mais publica,
+            # então um E-STOP que pegou o canal antes nunca é seguido por um movimento fantasma.
+            if abort_event is not None and abort_event.is_set():
+                raise CommandAborted(f"{cmd} não publicado: E-STOP/disarm ativo.")
+            seq = self._next_seq()
+            if batched:
+                regs, batch_regs = build(seq)
+            else:
+                regs = build(seq)
+            return self._handshake_locked(cmd, seq, regs, batch_regs, timeout_s)
+        finally:
+            self._cmd_lock.release()
+
+    def _handshake_locked(
         self,
         cmd: str,
         seq: int,
