@@ -609,7 +609,7 @@ def make_http_server(controller: BridgeController, host: str, port: int) -> Thre
 
 
 def load_settings(path: Path) -> Dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
 def main() -> None:

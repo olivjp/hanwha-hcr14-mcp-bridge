@@ -49,7 +49,8 @@ if ($needsToken) {
     $settings.auth_token = "hcr14-local-$hex"
     Write-Host "[OK] Generated local auth_token in bridge_settings.json (kept hidden)." -ForegroundColor Green
 }
-$settings | ConvertTo-Json -Depth 6 | Set-Content -Path $SettingsPath -Encoding UTF8
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($SettingsPath, ($settings | ConvertTo-Json -Depth 6), $utf8NoBom)
 $token = [string]$settings.auth_token
 
 # 2. Run offline E2E tests
@@ -90,7 +91,7 @@ if ($RegisterMcp) {
     } else {
         $mcpObj.mcpServers | Add-Member -NotePropertyName "hanwha-hcr14" -NotePropertyValue $entry
     }
-    $mcpObj | ConvertTo-Json -Depth 10 | Set-Content -Path $mcpConfigPath -Encoding UTF8
+    [System.IO.File]::WriteAllText($mcpConfigPath, ($mcpObj | ConvertTo-Json -Depth 10), $utf8NoBom)
     Write-Host "[OK] Registered 'hanwha-hcr14' MCP server in $mcpConfigPath." -ForegroundColor Green
     Write-Host "     Reload MCP servers in your AI client to activate hcr14_* tools." -ForegroundColor Yellow
 }
