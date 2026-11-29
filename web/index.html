@@ -18,7 +18,6 @@
     <span class="sep-v brand-sep" aria-hidden="true"></span>
 
     <div class="recipe-box">
-      <input id="recipe-name" class="recipe-name" type="text" maxlength="64" spellcheck="false" aria-label="Nome da receita" title="Renomear receita" />
       <div class="tb-group" role="group" aria-label="Arquivo da receita">
         <button id="btn-open" type="button" class="tb-btn" title="Abrir receita salva ou exemplo">
           <svg viewBox="0 0 18 18" width="14" height="14" aria-hidden="true"><path d="M2.5 5.2a1.4 1.4 0 0 1 1.4-1.4h3.2l1.4 1.6h5.6a1.4 1.4 0 0 1 1.4 1.4v6.4a1.4 1.4 0 0 1-1.4 1.4H3.9a1.4 1.4 0 0 1-1.4-1.4z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
@@ -40,16 +39,27 @@
     </div>
 
     <div class="topbar-right">
+      <div id="makita-do-pill" class="makita-do-pill off" role="status" title="Estado instantâneo da saída digital (DO) da pistola Makita">
+        <span class="mk-led" aria-hidden="true"></span>
+        <span id="makita-do-text">Makita DO 0: OFF</span>
+      </div>
       <div id="live-tcp-pill" class="tcp-pill mono" hidden title="Posição ao vivo do TCP na Base do robô (mm)">
         <span class="tcp-dot" aria-hidden="true"></span>
         <span id="live-tcp-text">X — · Y — · Z —</span>
       </div>
+      <div id="eth-link-pill" class="eth-pill disconnected" role="status" aria-label="Conexão Ethernet Modbus TCP/IP com o robô físico: desconectada" title="Ethernet Modbus TCP/IP: sem conexão com o robô físico">
+        <span class="eth-dot" aria-hidden="true"></span>
+        <span id="eth-link-text">Modbus TCP/IP</span>
+      </div>
       <div id="robot-pill" class="status-pill offline" role="status" title="Conexão com o HCR-14">
         <span class="pill-dot" aria-hidden="true"></span><span id="robot-pill-text">Conectando…</span>
       </div>
-      <button id="btn-settings" type="button" class="tb-btn settings-btn" aria-expanded="false" aria-controls="settings" title="Plano de trabalho, velocidades, pistola e ponte">
-        <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><circle cx="10" cy="10" r="2.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10 2.5v2.2M10 15.3v2.2M2.5 10h2.2M15.3 10h2.2M4.7 4.7l1.6 1.6M13.7 13.7l1.6 1.6M4.7 15.3l1.6-1.6M13.7 6.3l1.6-1.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-        <span class="btn-settings-lbl">Configuração</span>
+      <button id="btn-settings" type="button" class="tb-btn settings-btn" aria-expanded="false" aria-controls="settings" title="Configurações: planos de trabalho, bico, velocidade e ponte">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+          <path d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4z" fill="none" stroke="currentColor" stroke-width="1.9"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+        </svg>
+        <span class="btn-settings-lbl">Configurações</span>
       </button>
       <span class="sep-v safety-sep" aria-hidden="true"></span>
       <button id="btn-estop" type="button" class="estop-btn" title="Parada por software: interrompe a sequência e desliga a Makita. Para parada IMEDIATA use o E-STOP físico do Teach Pendant.">
@@ -73,11 +83,41 @@
         </div>
       </div>
 
-      <label class="makita-master" title="Liga a pistola Makita automaticamente em cada forma ou junta (ajustável no inspetor)">
-        <input id="makita-master" type="checkbox" />
-        <span class="switch" aria-hidden="true"></span>
-        <span class="mm-text">Selante (Makita)</span>
-      </label>
+      <div class="deposition-box" id="deposition-box">
+        <label class="makita-master" title="Ao marcar: no 1º ponto liga a pistola Makita, ativa o Wait configurado e deposita até o ponto final, desligando no fim.">
+          <input id="makita-master" type="checkbox" />
+          <span class="switch" aria-hidden="true"></span>
+          <span class="mm-text-wrap">
+            <span class="mm-text">Depositar ao longo da trajetória</span>
+            <small id="makita-master-sub" class="mm-sub">Não depositar — apenas movimentar o robô</small>
+          </span>
+        </label>
+        <div class="deposition-wait" id="deposition-wait-row">
+          <div class="dw-top">
+            <label class="dw-label" for="makita-wait-select">Wait inicial</label>
+            <select id="makita-wait-select" class="dw-select" aria-label="Tempo de Wait antes de iniciar a deposição">
+              <option value="0">0 s (sem espera)</option>
+              <option value="0.1">0,1 s</option>
+              <option value="0.25">0,25 s</option>
+              <option value="0.5">0,5 s</option>
+              <option value="1">1,0 s</option>
+              <option value="1.5">1,5 s</option>
+              <option value="2">2,0 s</option>
+              <option value="3">3,0 s</option>
+              <option value="5">5,0 s</option>
+              <option id="makita-wait-custom-opt" value="custom">Outro…</option>
+            </select>
+            <button id="makita-wait-edit" type="button" class="tiny-btn dw-edit-btn" hidden title="Editar valor personalizado de Wait">✎</button>
+          </div>
+          <div id="makita-wait-custom-wrap" class="dw-custom-row" hidden>
+            <span class="num-wrap dw-custom">
+              <input id="makita-wait-custom" type="number" min="0" max="1000" step="any" placeholder="0 a 1000" aria-label="Wait personalizado em segundos (0 a 1000)" />
+              <span class="num-unit">s</span>
+            </span>
+            <button id="makita-wait-apply" type="button" class="tiny-btn dw-apply-btn" title="Confirmar valor (Enter)">OK</button>
+          </div>
+        </div>
+      </div>
 
       <div class="rail-tabs" role="tablist" aria-label="Modo do painel esquerdo">
         <button id="ltab-cam" type="button" role="tab" aria-selected="false" aria-controls="lpane-cam" class="rail-tab"><span>Peça</span><span id="ltab-cam-badge" class="tab-count" hidden>0</span></button>
@@ -256,7 +296,8 @@
 
         <div class="tool-group" role="group" aria-label="Ferramentas da vista 3D">
           <button id="v-robot" type="button" class="toggle active" aria-pressed="true" title="Mostrar/ocultar o HCR-14 animado (ilustrativo; caminho em escala real)">Robô</button>
-          <button id="v-seams" type="button" class="toggle active" aria-pressed="true" title="Mostrar/ocultar juntas candidatas detectadas no 3D">Juntas</button>
+          <button id="v-joints" type="button" class="toggle" aria-pressed="false" title="Mostrar/ocultar as 6 juntas (J1–J6), limites e velocidades conforme o manual do Hanwha HCR-14">Juntas</button>
+          <button id="v-seams" type="button" class="toggle active" aria-pressed="true" hidden title="Mostrar/ocultar juntas candidatas detectadas na peça CAD/Visão">Juntas peça</button>
           <button id="v-travel" type="button" class="toggle" aria-pressed="false" title="Mostrar/ocultar trajetória no ar entre uma figura e outra">No ar</button>
           <button id="v-axes" type="button" class="toggle active" aria-pressed="true" title="Mostrar ou ocultar a base ortonormal X, Y, Z">Eixos</button>
           <button id="v-snap" type="button" class="toggle active" aria-pressed="true" title="Ímã 5 mm: ao arrastar formas paramétricas no 3D, encaixa de 5 em 5 mm e 5 em 5° (segure Alt para livre)">Ímã</button>
@@ -274,15 +315,33 @@
       </div>
 
       <div id="draw-banner" class="draw-banner" role="status" hidden>
-        Clique no plano para marcar pontos (<strong id="draw-count">0</strong>)
-        <button id="draw-finish" type="button" class="ghost-btn">Concluir (Enter)</button>
-        <button id="draw-cancel" type="button" class="tiny-btn">Cancelar (Esc)</button>
+        <span class="draw-tip">Arraste livre ou clique ponto a ponto</span>
+        <span class="draw-badge"><strong id="draw-count">0</strong> pts</span>
+        <button id="draw-undo" type="button" class="tiny-btn" disabled title="Desfazer último ponto ou traço (Backspace / Ctrl+Z)">Desfazer</button>
+        <button id="draw-close" type="button" class="tiny-btn" aria-pressed="false" disabled title="Fecha ou reabre o contorno do último traço">Fechar</button>
+        <button id="draw-clear" type="button" class="tiny-btn" disabled title="Apaga o rascunho atual sem sair do desenho">Limpar</button>
+        <button id="draw-finish" type="button" class="primary-btn" disabled title="Salva o desenho na sequência e volta ao 3D">✓ Confirmar</button>
+        <button id="draw-cancel" type="button" class="tiny-btn" title="Descarta o rascunho e volta ao 3D (Esc)">Cancelar</button>
       </div>
 
       <div id="job-banner" class="job-banner" role="status" hidden>
         <div class="job-row"><span class="spinner" aria-hidden="true"></span><span id="job-text">Executando…</span></div>
         <div class="job-bar"><i id="job-progress"></i></div>
       </div>
+
+      <aside id="joints-hud" class="joints-hud" hidden aria-label="Juntas do robô HCR-14 conforme manual">
+        <div class="jh-head">
+          <div>
+            <strong>Juntas HCR-14</strong>
+            <small>Manual · Alcance 1420 mm · 14 kg · ±0.04 mm</small>
+          </div>
+          <div class="jh-head-right">
+            <span id="joints-hud-src" class="jh-src">Padrão</span>
+            <button id="joints-hud-close" type="button" class="tiny-btn quiet" title="Fechar painel de juntas" aria-label="Fechar painel de juntas">×</button>
+          </div>
+        </div>
+        <div id="joints-hud-list" class="jh-list"></div>
+      </aside>
 
       <div class="stage-footer">
         <div class="legend" aria-label="Legenda da trajetória">
@@ -311,6 +370,7 @@
         <div class="insp-tabs" role="tablist" aria-label="Abas do inspetor">
           <button id="tab-props" type="button" role="tab" aria-selected="true" aria-controls="pane-props" class="insp-tab active">Propriedades</button>
           <button id="tab-points" type="button" role="tab" aria-selected="false" aria-controls="pane-points" class="insp-tab">Pontos <span id="tab-points-count" class="tab-count" hidden>0</span></button>
+          <button id="tab-telemetry" type="button" role="tab" aria-selected="false" aria-controls="pane-telemetry" class="insp-tab">Inspeção <span id="tab-telemetry-count" class="tab-count" hidden>0</span></button>
         </div>
         <button id="inspector-collapse" type="button" class="icon-btn quiet insp-collapse-btn" title="Recolher inspetor" aria-label="Recolher inspetor">
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3.5L10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -336,6 +396,65 @@
           </div>
         </section>
       </div>
+
+      <div id="pane-telemetry" class="insp-pane" role="tabpanel" aria-labelledby="tab-telemetry" hidden>
+        <section id="telemetry-panel" class="telemetry-panel">
+          <div class="tm-head">
+            <div>
+              <strong>Correntes &amp; Temperaturas</strong>
+              <small id="tm-source-lbl" class="tm-sub">Aguardando leitura…</small>
+            </div>
+            <div class="tm-acts">
+              <button id="tm-record-btn" type="button" class="tiny-btn active" aria-pressed="true" title="Pausar/retomar gravação ao longo do tempo">● Gravando</button>
+              <button id="tm-clear-btn" type="button" class="tiny-btn quiet" title="Limpar histórico gravado">Limpar</button>
+              <button id="tm-csv-btn" type="button" class="tiny-btn" title="Exportar série temporal em CSV">CSV</button>
+            </div>
+          </div>
+
+          <div id="tm-info-banner" class="tm-info-banner"></div>
+
+          <div id="tm-live-grid" class="tm-live-grid" aria-label="Valores atuais por junta"></div>
+
+          <div class="tm-chart-box">
+            <div class="tm-chart-head">
+              <div class="seg" id="tm-metric-seg" role="group" aria-label="Métrica do gráfico">
+                <button type="button" data-metric="temp" class="active" aria-pressed="true">Temp (°C)</button>
+                <button type="button" data-metric="curr" aria-pressed="false">Corrente (A)</button>
+              </div>
+              <div class="tm-legend" id="tm-legend"></div>
+            </div>
+            <canvas id="tm-chart" width="280" height="140" aria-label="Gráfico temporal de juntas"></canvas>
+          </div>
+
+          <details class="tm-map-details" id="tm-map-details">
+            <summary>Mapear corrente Modbus (HCR-14 real)</summary>
+            <div class="tm-map-body">
+              <p class="hint">Temperaturas usam regs <code>330..335</code> (validado ao vivo). Para correntes (<code>J1..J6</code>), informe o bloco mapeado ou faça a varredura com o robô real:</p>
+              <div class="grid-2">
+                <label for="tm-curr-addr">Reg. inicial (0 = off)<span class="num-wrap"><input id="tm-curr-addr" type="number" min="0" max="65000" step="1" placeholder="ex: 320" /><span class="num-unit">reg</span></span></label>
+                <label for="tm-curr-scale">Escala<select id="tm-curr-scale" class="cam-select">
+                  <option value="0.001">0,001 A (1 mA)</option>
+                  <option value="0.01" selected>0,01 A (10 mA)</option>
+                  <option value="0.1">0,1 A</option>
+                  <option value="1">1 A</option>
+                </select></label>
+              </div>
+              <div class="tm-map-btns">
+                <button id="tm-curr-apply" type="button" class="ghost-btn">Aplicar registrador</button>
+                <button id="tm-scan-btn" type="button" class="tiny-btn">Varrer blocos</button>
+              </div>
+              <div id="tm-scan-out" class="tm-scan-out" hidden></div>
+            </div>
+          </details>
+
+          <div class="tm-table-wrap">
+            <table class="pp-table tm-table">
+              <thead><tr><th>t(s)</th><th>T1..T6 (°C)</th><th>I1..I6 (A)</th></tr></thead>
+              <tbody id="tm-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
     </aside>
 
     <!-- ============================== DRAWER CONFIGURAÇÃO (COM ABAS) ============================== -->
@@ -355,6 +474,50 @@
       <div class="drawer-body frame-local_2d">
         <!-- Aba 1: Peça & Plano -->
         <div id="cfg-pane-frame" class="cfg-pane" role="tabpanel" aria-labelledby="cfg-tab-frame">
+          <div class="group">
+            <div class="group-title">
+              <span>Plano selecionado</span>
+              <button id="btn-plane-add" type="button" class="tiny-btn">+ Adicionar plano</button>
+            </div>
+            <div class="plane-select-row">
+              <select id="plane-select" class="cam-select plane-select" aria-label="Plano de trabalho salvo"></select>
+              <button id="btn-plane-del" type="button" class="tiny-btn quiet" title="Remover plano salvo selecionado" disabled>Remover</button>
+            </div>
+            <p class="hint" id="plane-active-hint"></p>
+
+            <div id="plane-add-box" class="plane-add-box" hidden>
+              <label class="field-stack" for="plane-add-name">Nome do plano (ex.: Plano_Rafael)
+                <input id="plane-add-name" type="text" maxlength="48" placeholder="Ex.: Plano_Rafael" spellcheck="false" />
+              </label>
+              <div class="plane-add-tools">
+                <button id="btn-plane-extract" type="button" class="ghost-btn" title="Busca o nome em celula_config/planos ou extrai a pose TCP ao vivo (Modbus 400..405) do manipulador">Extrair do manipulador</button>
+                <button id="btn-plane-3pt-toggle" type="button" class="tiny-btn" aria-expanded="false">Calibrar 3 pts</button>
+              </div>
+              <div id="plane-3pt-box" class="plane-3pt-box" hidden>
+                <p class="hint">Encoste a ponta do bico em 3 pontos físicos da peça usando o robô e capture cada ponto:</p>
+                <div class="plane-3pt-row">
+                  <button id="btn-p3-o" type="button" class="tiny-btn">1. Origem (O)</button>
+                  <button id="btn-p3-x" type="button" class="tiny-btn">2. Eixo +X</button>
+                  <button id="btn-p3-y" type="button" class="tiny-btn">3. Plano +Y</button>
+                </div>
+                <div id="plane-3pt-status" class="hint"></div>
+              </div>
+              <p id="plane-extract-status" class="hint" role="status"></p>
+              <div class="grid-3">
+                <label for="pa-x">X<span class="num-wrap"><input id="pa-x" type="number" step="any" value="0" /><span class="num-unit">mm</span></span></label>
+                <label for="pa-y">Y<span class="num-wrap"><input id="pa-y" type="number" step="any" value="0" /><span class="num-unit">mm</span></span></label>
+                <label for="pa-z">Z<span class="num-wrap"><input id="pa-z" type="number" step="any" value="0" /><span class="num-unit">mm</span></span></label>
+                <label for="pa-rx">Rx<span class="num-wrap"><input id="pa-rx" type="number" step="any" value="0" /><span class="num-unit">°</span></span></label>
+                <label for="pa-ry">Ry<span class="num-wrap"><input id="pa-ry" type="number" step="any" value="0" /><span class="num-unit">°</span></span></label>
+                <label for="pa-rz">Rz<span class="num-wrap"><input id="pa-rz" type="number" step="any" value="0" /><span class="num-unit">°</span></span></label>
+              </div>
+              <div class="plane-add-actions">
+                <button id="btn-plane-cancel" type="button" class="ghost-btn">Cancelar</button>
+                <button id="btn-plane-save" type="button" class="primary-btn">Salvar e usar plano</button>
+              </div>
+            </div>
+          </div>
+
           <div class="group">
             <div class="group-title">
               <span>Onde fica a peça</span>
@@ -400,7 +563,7 @@
             <div class="group-title"><span>Pistola Makita</span></div>
             <div class="grid-3">
               <label for="p-pin">Pino DO<span class="num-wrap"><input id="p-pin" type="number" min="0" max="15" step="1" /><span class="num-unit">DO</span></span></label>
-              <label for="p-prepress">Pré-pressão<span class="num-wrap"><input id="p-prepress" type="number" min="0" max="5" step="any" /><span class="num-unit">s</span></span></label>
+              <label for="p-prepress">Pré-pressão<span class="num-wrap"><input id="p-prepress" type="number" min="0" max="1000" step="any" /><span class="num-unit">s</span></span></label>
               <label for="p-cutoff">Desliga aos<span class="num-wrap"><input id="p-cutoff" type="number" min="50" max="100" step="any" /><span class="num-unit">%</span></span></label>
             </div>
             <p class="hint" id="p-pin-hint"></p>
@@ -513,10 +676,81 @@
   <div id="palette" class="modal" hidden>
     <div class="modal-card palette-card" role="dialog" aria-modal="true" aria-labelledby="palette-title">
       <div class="pal-head"><h3 id="palette-title">Adicionar à sequência</h3><button id="palette-close" type="button" class="tiny-btn">Fechar</button></div>
-      <div class="pal-section">Formas</div>
-      <div id="pal-shapes" class="pal-grid"></div>
-      <div class="pal-section">Ações</div>
-      <div id="pal-actions" class="pal-grid small"></div>
+      <div class="pal-tabs" role="tablist" aria-label="Categorias de trajetória">
+        <button id="pal-tab-presets" type="button" role="tab" aria-selected="true" aria-controls="pal-pane-presets" data-pal-tab="presets" class="pal-tab active">Trajetórias Prontas</button>
+        <button id="pal-tab-shapes" type="button" role="tab" aria-selected="false" aria-controls="pal-pane-shapes" data-pal-tab="shapes" class="pal-tab">Formas</button>
+        <button id="pal-tab-actions" type="button" role="tab" aria-selected="false" aria-controls="pal-pane-actions" data-pal-tab="actions" class="pal-tab">Ações</button>
+      </div>
+
+      <div id="pal-pane-presets" class="pal-pane" role="tabpanel" aria-labelledby="pal-tab-presets">
+        <div class="seg wide preset-switch" id="preset-kind-seg" role="group" aria-label="Tipo de trajetória pronta">
+          <button id="preset-btn-line" type="button" data-preset="line" class="active" aria-pressed="true">Cordão Retilíneo</button>
+          <button id="preset-btn-arc" type="button" data-preset="arc" aria-pressed="false">Cordão em Arco</button>
+        </div>
+
+        <div id="preset-form-line" class="preset-form">
+          <div class="grid-3">
+            <label for="pr-line-count">Qtd. de filetes<span class="num-wrap"><input id="pr-line-count" type="number" min="1" max="50" step="1" value="3" /><span class="num-unit">un</span></span></label>
+            <label for="pr-line-len">Comprimento<span class="num-wrap"><input id="pr-line-len" type="number" min="1" max="1500" step="1" value="100" /><span class="num-unit">mm</span></span></label>
+            <label for="pr-line-spacing">Espaçamento<span class="num-wrap"><input id="pr-line-spacing" type="number" min="-500" max="500" step="1" value="25" /><span class="num-unit">mm</span></span></label>
+          </div>
+          <label class="field-stack" for="pr-line-axis">Direção dos filetes e do espaçamento
+            <select id="pr-line-axis" class="cam-select">
+              <option value="x">Filetes ao longo de X · espaçamento em Y</option>
+              <option value="y">Filetes ao longo de Y · espaçamento em X</option>
+            </select>
+          </label>
+          <div class="preset-subhead">Coordenadas do 1º filete (início)</div>
+          <div class="grid-3">
+            <label for="pr-line-x">X inicial<span class="num-wrap"><input id="pr-line-x" type="number" step="1" value="-50" /><span class="num-unit">mm</span></span></label>
+            <label for="pr-line-y">Y inicial<span class="num-wrap"><input id="pr-line-y" type="number" step="1" value="-25" /><span class="num-unit">mm</span></span></label>
+            <label for="pr-line-z">Z inicial<span class="num-wrap"><input id="pr-line-z" type="number" step="0.5" value="0" /><span class="num-unit">mm</span></span></label>
+          </div>
+          <div class="preset-subhead">Coordenadas calculadas automaticamente</div>
+          <div id="pr-line-preview" class="preset-preview" aria-live="polite"></div>
+          <div class="preset-actions">
+            <button id="pr-line-add" type="button" class="primary-btn full">Adicionar Cordão Retilíneo à sequência</button>
+          </div>
+        </div>
+
+        <div id="preset-form-arc" class="preset-form" hidden>
+          <div class="grid-3">
+            <label for="pr-arc-count">Qtd. de arcos<span class="num-wrap"><input id="pr-arc-count" type="number" min="1" max="50" step="1" value="3" /><span class="num-unit">un</span></span></label>
+            <label for="pr-arc-radius">Raio dos arcos<span class="num-wrap"><input id="pr-arc-radius" type="number" min="2" max="1000" step="1" value="45" /><span class="num-unit">mm</span></span></label>
+            <label for="pr-arc-spacing">Espaçamento<span class="num-wrap"><input id="pr-arc-spacing" type="number" min="-500" max="500" step="1" value="25" /><span class="num-unit">mm</span></span></label>
+          </div>
+          <div class="grid-3">
+            <label for="pr-arc-dir">Espaçamento
+              <select id="pr-arc-dir" class="cam-select">
+                <option value="y">Deslocar em Y</option>
+                <option value="x">Deslocar em X</option>
+                <option value="radial">Concêntrico (+R)</option>
+              </select>
+            </label>
+            <label for="pr-arc-start">Ângulo inicial<span class="num-wrap"><input id="pr-arc-start" type="number" min="-360" max="360" step="5" value="0" /><span class="num-unit">°</span></span></label>
+            <label for="pr-arc-end">Ângulo final<span class="num-wrap"><input id="pr-arc-end" type="number" min="-360" max="360" step="5" value="180" /><span class="num-unit">°</span></span></label>
+          </div>
+          <div class="preset-subhead">Coordenadas do 1º filete (centro do 1º arco)</div>
+          <div class="grid-3">
+            <label for="pr-arc-x">X centro<span class="num-wrap"><input id="pr-arc-x" type="number" step="1" value="0" /><span class="num-unit">mm</span></span></label>
+            <label for="pr-arc-y">Y centro<span class="num-wrap"><input id="pr-arc-y" type="number" step="1" value="-25" /><span class="num-unit">mm</span></span></label>
+            <label for="pr-arc-z">Z inicial<span class="num-wrap"><input id="pr-arc-z" type="number" step="0.5" value="0" /><span class="num-unit">mm</span></span></label>
+          </div>
+          <div class="preset-subhead">Coordenadas calculadas automaticamente</div>
+          <div id="pr-arc-preview" class="preset-preview" aria-live="polite"></div>
+          <div class="preset-actions">
+            <button id="pr-arc-add" type="button" class="primary-btn full">Adicionar Cordão em Arco à sequência</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="pal-pane-shapes" class="pal-pane" role="tabpanel" aria-labelledby="pal-tab-shapes" hidden>
+        <div id="pal-shapes" class="pal-grid"></div>
+      </div>
+
+      <div id="pal-pane-actions" class="pal-pane" role="tabpanel" aria-labelledby="pal-tab-actions" hidden>
+        <div id="pal-actions" class="pal-grid small"></div>
+      </div>
     </div>
   </div>
 

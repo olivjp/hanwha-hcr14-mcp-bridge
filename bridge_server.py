@@ -250,8 +250,15 @@ class BridgeController:
         # Estado da pistola atravessa chamadas HTTP: lotes do cliente não perdem o failsafe.
         self._makita_on = False
         self._last_xyz: Optional[Tuple[float, float, float]] = None
+        raw_curr_addr = settings.get("current_regs_start")
+        self.current_regs_start: Optional[int] = int(raw_curr_addr) if raw_curr_addr else None
+        self.current_scale_a: float = float(settings.get("current_scale_a", 0.01))
         self.simulation = bool(settings.get("simulation", False))
         self.recipes_dir = Path(settings.get("recipes_dir", Path(__file__).resolve().parent / "recipes"))
+        self.planes_path = Path(settings.get("planes_path", Path(__file__).resolve().parent / "planes.json"))
+        self.cell_config_path = Path(
+            settings.get("cell_config_path", Path(__file__).resolve().parent.parent / "05-conexao-hcr14" / "celula_config.json")
+        )
         self.web_dir = Path(settings.get("web_dir", Path(__file__).resolve().parent / "web"))
         self._job_lock = threading.Lock()
         self._state_lock = threading.Lock()  # arm/disarm/E-STOP vs. aquisição do _motion_lock
@@ -299,6 +306,14 @@ class BridgeController:
     def get_status(self) -> Dict[str, Any]:
         hub_status = self.hub.get_status()
         self._remember_live_pose(hub_status)
+        joint_currents_a: Optional[List[float]] = None
+        current_err: Optional[str] = None
+        if self.current_regs_start is not None and hub_status.get("connected") and isinstance(self.hub, ModbusRobotHub):
+            try:
+                raw_c = self.hub.client.read_int16_registers(self.current_regs_start, 6, fc=0x03)
+                joint_currents_a = [round(v * self.current_scale_a, 3) for v in raw_c]
+            except Exception as exc:
+                current_err = str(exc)
         with self._job_lock:
             job_copy = dict(self._active_job) if self._active_job else None
         return {
@@ -312,6 +327,10 @@ class BridgeController:
             "makita_on": self._makita_on,
             "speed_override_pct": self.speed_override_pct,
             "batch_max_poses": int(getattr(self.hub, "batch_max_poses", 0)),
+            "current_regs_start": self.current_regs_start,
+            "current_scale_a": self.current_scale_a,
+            "joint_currents_a": joint_currents_a,
+            "joint_currents_error": current_err,
             "safety_limits": self.limits.to_dict(),
             **hub_status,
         }
@@ -676,6 +695,39 @@ class BridgeController:
             "int16": raw_i16,
         }
 
+    def scan_current_candidate_blocks(self) -> Dict[str, Any]:
+        """Varre blocos candidatos de corrente/torque no HCR-14 (somente leitura FC 0x03)."""
+        if not isinstance(self.hub, ModbusRobotHub):
+            raise NotImplementedError("Varredura disponível apenas em modo Modbus.")
+        candidates = [
+            (290, 6, "290..295 (UR-style currents)"),
+            (310, 6, "310..315 (velocidade/torque)"),
+            (320, 6, "320..325 (corrente motor J1..J6)"),
+            (340, 6, "340..345 (torques J1..J6)"),
+            (350, 6, "350..355 (corrente/torque ext.)"),
+            (360, 6, "360..365 (telemetria extra)"),
+        ]
+        blocks = []
+        for start, count, label in candidates:
+            try:
+                vals = self.hub.client.read_int16_registers(start, count, fc=0x03)
+                blocks.append({
+                    "start_addr": start,
+                    "count": count,
+                    "label": label,
+                    "int16": vals,
+                    "active": any(v != 0 for v in vals),
+                })
+            except Exception as exc:
+                blocks.append({
+                    "start_addr": start,
+                    "count": count,
+                    "label": label,
+                    "error": str(exc),
+                    "active": False,
+                })
+        return {"ok": True, "simulation": self.simulation, "blocks": blocks}
+
     # ------------------------------------------------------------------ Motion Studio
     @staticmethod
     def _parse_finite_float(raw: Any, field: str) -> float:
@@ -723,6 +775,20 @@ class BridgeController:
             if val_i not in (0, 1) and not (2 <= val_i <= 16):
                 raise ValueError("modbus_batch_max_poses deve ser 0 ou entre 2 e 16.")
             new_batch = val_i
+        if "current_regs_start" in cfg:
+            raw_cs = cfg["current_regs_start"]
+            if raw_cs in (None, "", 0, "0"):
+                self.current_regs_start = None
+            else:
+                cs_val = self._parse_finite_int(raw_cs, "current_regs_start")
+                if not (1 <= cs_val <= 65000):
+                    raise ValueError("current_regs_start deve estar entre 1 e 65000 (ou 0 para desativar).")
+                self.current_regs_start = cs_val
+        if "current_scale_a" in cfg:
+            sc_val = self._parse_finite_float(cfg["current_scale_a"], "current_scale_a")
+            if not (1e-6 <= sc_val <= 10.0):
+                raise ValueError("current_scale_a deve estar entre 1e-6 e 10.0.")
+            self.current_scale_a = sc_val
 
         self.speed_override_pct = new_speed
         self.handshake_overhead_s = new_overhead
@@ -733,12 +799,16 @@ class BridgeController:
             speed_override_pct=self.speed_override_pct,
             handshake_overhead_s=self.handshake_overhead_s,
             batch_max_poses=int(getattr(self.hub, "batch_max_poses", 0)),
+            current_regs_start=self.current_regs_start,
+            current_scale_a=self.current_scale_a,
         )
         return {
             "ok": True,
             "speed_override_pct": self.speed_override_pct,
             "handshake_overhead_s": self.handshake_overhead_s,
             "batch_max_poses": int(getattr(self.hub, "batch_max_poses", 0)),
+            "current_regs_start": self.current_regs_start,
+            "current_scale_a": self.current_scale_a,
         }
 
     def compile_studio_recipe(self, recipe: Dict[str, Any]) -> Dict[str, Any]:
@@ -899,6 +969,133 @@ class BridgeController:
             raise FileNotFoundError(f"Receita não encontrada: {safe}")
         path.unlink()
         return {"ok": True, "deleted": safe}
+
+    # ------------------------------------------------------------------ Planos de trabalho (planes.json)
+    def _read_saved_planes_map(self) -> Dict[str, Dict[str, Any]]:
+        if not self.planes_path.exists():
+            return {}
+        try:
+            raw = json.loads(self.planes_path.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict):
+                return raw
+        except Exception:
+            pass
+        return {}
+
+    def _read_cell_config_planes(self) -> Dict[str, Dict[str, Any]]:
+        if not self.cell_config_path.exists():
+            return {}
+        try:
+            raw = json.loads(self.cell_config_path.read_text(encoding="utf-8-sig"))
+            planes = raw.get("planes") if isinstance(raw, dict) else None
+            return planes if isinstance(planes, dict) else {}
+        except Exception:
+            return {}
+
+    def list_planes(self) -> Dict[str, Any]:
+        saved = self._read_saved_planes_map()
+        items = list(saved.values())
+        items.sort(key=lambda x: str(x.get("name", "")).lower())
+        return {"ok": True, "planes": items}
+
+    def save_plane(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        name = str(body.get("name") or "").strip()
+        if not name:
+            raise ValueError("Informe o nome do plano.")
+        safe = self._sanitize_slug(name)
+        mode = str(body.get("mode") or "plane_6d").lower()
+        if mode not in ("local_2d", "plane_6d", "base"):
+            mode = "plane_6d"
+        plane = {
+            "slug": safe,
+            "name": name[:48],
+            "mode": mode,
+            "x": round(float(body.get("x", 0.0)), 3),
+            "y": round(float(body.get("y", 0.0)), 3),
+            "z": round(float(body.get("z", 0.0)), 3),
+            "rx": round(float(body.get("rx", 0.0)), 3),
+            "ry": round(float(body.get("ry", 0.0)), 3),
+            "rz": round(float(body.get("rz", 0.0)), 3),
+            "source": str(body.get("source") or "manual"),
+            "updated_at": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M"),
+        }
+        saved = self._read_saved_planes_map()
+        saved[safe] = plane
+        self.planes_path.parent.mkdir(parents=True, exist_ok=True)
+        self.planes_path.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
+        return {"ok": True, "plane": plane}
+
+    def delete_plane(self, slug: str) -> Dict[str, Any]:
+        safe = self._sanitize_slug(slug)
+        saved = self._read_saved_planes_map()
+        if safe not in saved:
+            raise FileNotFoundError(f"Plano não encontrado: {safe}")
+        del saved[safe]
+        self.planes_path.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
+        return {"ok": True, "deleted": safe}
+
+    def extract_plane_by_name(self, name: str) -> Dict[str, Any]:
+        q = str(name or "").strip()
+        if not q:
+            raise ValueError("Informe o nome do plano para buscar/extrair.")
+        q_low = q.lower()
+        q_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", q).strip("_").lower()
+
+        # 1. Busca em planos salvos localmente no estúdio (planes.json)
+        for p in self._read_saved_planes_map().values():
+            if str(p.get("name", "")).strip().lower() == q_low or str(p.get("slug", "")).lower() == q_slug:
+                return {
+                    "ok": True,
+                    "found_by_name": True,
+                    "source": "saved_planes",
+                    "plane": p,
+                    "rodi_named_planes_supported": False,
+                    "message": f"Plano '{p['name']}' carregado dos planos salvos do estúdio.",
+                }
+
+        # 2. Busca em celula_config.json (se já calibrado)
+        cell_planes = self._read_cell_config_planes()
+        for k, entry in cell_planes.items():
+            if k.strip().lower() == q_low or str(entry.get("display_name", "")).strip().lower() == q_low:
+                pose = entry.get("pose")
+                if isinstance(pose, dict) and all(ax in pose for ax in ("x", "y", "z")):
+                    return {
+                        "ok": True,
+                        "found_by_name": True,
+                        "source": "celula_config",
+                        "plane": {
+                            "slug": q_slug or k.lower(),
+                            "name": q,
+                            "mode": "base" if k.lower() == "base" else "plane_6d",
+                            "x": float(pose.get("x", 0.0)),
+                            "y": float(pose.get("y", 0.0)),
+                            "z": float(pose.get("z", 0.0)),
+                            "rx": float(pose.get("rx", 0.0)),
+                            "ry": float(pose.get("ry", 0.0)),
+                            "rz": float(pose.get("rz", 0.0)),
+                        },
+                        "rodi_named_planes_supported": False,
+                        "message": f"Plano '{q}' carregado de celula_config.json.",
+                    }
+
+        # 3. Extrai pose TCP ao vivo do manipulador (Modbus 400..405) e informa limitação real do Rodi
+        st = self.get_status()
+        live = st.get("live_pose")
+        return {
+            "ok": True,
+            "found_by_name": False,
+            "source": "live_tcp" if live else "none",
+            "live_pose": live,
+            "rodi_named_planes_supported": False,
+            "message": (
+                f"O protocolo Modbus TCP do Rodi v3.003 (regs 400..405) não expõe planos salvos pelo nome '{q}'. "
+                + (
+                    "Pose TCP atual do manipulador extraída para preencher X, Y, Z, Rx, Ry, Rz; ajuste ou use 'Calibrar 3 pts'."
+                    if live
+                    else "Robô sem pose ao vivo no momento; informe as coordenadas de Coordinate/User Plane do Teach Pendant."
+                )
+            ),
+        }
 
     # ------------------------------------------------------------------ Cena CAM (CAD + Visão)
     def list_scene_demos(self) -> Dict[str, Any]:
@@ -1117,11 +1314,23 @@ class _RequestRejected(Exception):
         self.status = status
 
 
+class _StudioHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 64
+
+
 def make_http_server(controller: BridgeController, host: str, port: int) -> ThreadingHTTPServer:
     ui_session_token = secrets.token_urlsafe(24)
     httpd_ref: Dict[str, Any] = {}
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        wbufsize = -1
+
+        def setup(self) -> None:
+            super().setup()
+            self.connection.settimeout(15.0)
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
@@ -1162,6 +1371,7 @@ def make_http_server(controller: BridgeController, host: str, port: int) -> Thre
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
+            self.wfile.flush()
 
         def _send_static(self, file_path: Path, set_ui_cookie: bool = False) -> None:
             if not file_path.exists() or not file_path.is_file():
@@ -1180,6 +1390,7 @@ def make_http_server(controller: BridgeController, host: str, port: int) -> Thre
                 )
             self.end_headers()
             self.wfile.write(data)
+            self.wfile.flush()
 
         def _cookie_session_ok(self) -> bool:
             if not (self._is_loopback() and self._host_is_loopback() and self._origin_ok()):
@@ -1245,6 +1456,7 @@ def make_http_server(controller: BridgeController, host: str, port: int) -> Thre
                 self.send_header("Cache-Control", "public, max-age=86400")
                 self.end_headers()
                 self.wfile.write(_FAVICON_SVG)
+                self.wfile.flush()
                 return
             if path in ("/", "/index.html", "/studio"):
                 self._send_static(controller.web_dir / "index.html", set_ui_cookie=True)
@@ -1264,6 +1476,9 @@ def make_http_server(controller: BridgeController, host: str, port: int) -> Thre
                     return
                 if path == "/recipes":
                     self._send_json(200, {"ok": True, "recipes": controller.list_recipes()})
+                    return
+                if path == "/planes":
+                    self._send_json(200, controller.list_planes())
                     return
                 if path == "/scene/demos":
                     self._send_json(200, controller.list_scene_demos())
@@ -1322,6 +1537,9 @@ def make_http_server(controller: BridgeController, host: str, port: int) -> Thre
                     fc = int(body.get("fc", 3))
                     self._send_json(200, controller.read_raw_registers(start, count, fc=fc))
                     return
+                if path == "/telemetry/scan-currents":
+                    self._send_json(200, controller.scan_current_candidate_blocks())
+                    return
                 if path == "/geometry/parse":
                     expr = str(body.get("expression", ""))
                     self._send_json(200, {"ok": True, "object": parse_geogebra_command(expr)})
@@ -1339,6 +1557,12 @@ def make_http_server(controller: BridgeController, host: str, port: int) -> Thre
                     name = str(body.get("name") or body.get("slug") or "")
                     recipe = body.get("recipe") or {}
                     self._send_json(200, controller.save_recipe(name, recipe))
+                    return
+                if path == "/planes":
+                    self._send_json(200, controller.save_plane(body))
+                    return
+                if path == "/planes/extract":
+                    self._send_json(200, controller.extract_plane_by_name(str(body.get("name") or "")))
                     return
                 if path == "/scene/cad":
                     self._send_json(200, controller.load_cad_scene(body))
@@ -1380,6 +1604,10 @@ def make_http_server(controller: BridgeController, host: str, port: int) -> Thre
                     slug = unquote(path[len("/recipes/") :])
                     self._send_json(200, controller.delete_recipe(slug))
                     return
+                if path.startswith("/planes/"):
+                    slug = unquote(path[len("/planes/") :])
+                    self._send_json(200, controller.delete_plane(slug))
+                    return
                 if path == "/scene":
                     self._send_json(200, controller.clear_active_scene())
                     return
@@ -1391,7 +1619,7 @@ def make_http_server(controller: BridgeController, host: str, port: int) -> Thre
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
 
-    srv = ThreadingHTTPServer((host, port), Handler)
+    srv = _StudioHTTPServer((host, port), Handler)
     httpd_ref["srv"] = srv
     return srv
 

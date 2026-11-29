@@ -87,13 +87,13 @@
       ],
       chips: ["ccw"],
       moreChips: ["native"],
-      summary: (o) => `R ${fmt(o.radius)} mm · ${fmt(o.start_deg)}°→${fmt(o.end_deg)}°`,
+      summary: (o) => `R ${fmt(o.radius)} mm · ${fmt(o.start_deg)}°→${fmt(o.end_deg)}°${o.z_offset_mm ? ` · Z ${fmt(o.z_offset_mm, 1)}` : ""}`,
     },
     line: {
       label: "Reta", desc: "Linha reta entre dois pontos", geo: true,
       make: () => ({ type: "line", x1: -60, y1: 0, x2: 60, y2: 0 }),
       fields: [{ pair: [F("x1", "Início X"), F("y1", "Início Y")] }, { pair: [F("x2", "Fim X"), F("y2", "Fim Y")] }],
-      summary: (o) => `${fmt(Math.hypot(o.x2 - o.x1, o.y2 - o.y1))} mm`,
+      summary: (o) => `${fmt(Math.hypot(o.x2 - o.x1, o.y2 - o.y1))} mm${o.z_offset_mm ? ` · Z ${fmt(o.z_offset_mm, 1)}` : ""}`,
     },
     sine_wave: {
       label: "Onda", desc: "Senoide (cordão ondulado)", geo: true,
@@ -212,18 +212,28 @@
       ] },
     },
     {
-      title: "Junta ondulada com selante", sub: "Onda com Makita e corte aos 90%",
+      title: "Junta ondulada com selante", sub: "Onda com depósito contínuo de selante",
       recipe: { name: "Junta ondulada", process: { use_makita: true }, objects: [
         { type: "sine_wave", name: "Junta", x0: -80, y0: 0, length: 160, amplitude: 12, cycles: 3, angle_deg: 0, phase_deg: 0 },
       ] },
     },
   ];
 
+  // Especificações oficiais das 6 juntas do Hanwha HCR-14 (Manual do Fabricante)
+  const HCR14_JOINT_SPECS = [
+    { id: "J1", name: "Base",     min: -360, max: 360, maxVel: 155 },
+    { id: "J2", name: "Ombro",    min: -360, max: 360, maxVel: 155 },
+    { id: "J3", name: "Cotovelo", min: -165, max: 165, maxVel: 230 },
+    { id: "J4", name: "Punho 1",  min: -360, max: 360, maxVel: 270 },
+    { id: "J5", name: "Punho 2",  min: -360, max: 360, maxVel: 270 },
+    { id: "J6", name: "Flange",   min: -360, max: 360, maxVel: 270 },
+  ];
+
   const DEFAULT_FRAME = { mode: "local_2d", x: 350.0, y: 0.0, z: -13.7, rx: 0.0, ry: 0.0, rz: 0.0, tcp_rx: 180.0, tcp_ry: 0.0, tcp_rz: 0.0, rotate_tcp_with_frame: false };
   const DEFAULT_PROCESS = {
     vel_mm_s: 35.0, acc_mm_s2: 200.0, approach_vel_mm_s: 80.0, approach_acc_mm_s2: 300.0, chord_tol_mm: 0.25,
     blend_mm: null, auto_approach_exit: true, approach_z_mm: 50.0, exit_z_mm: 50.0, use_makita: false,
-    makita_pin: 0, pre_press_s: 0.25, cutoff_pct: 90.0,
+    makita_pin: 0, pre_press_s: 0.25, cutoff_pct: 100.0,
   };
 
   // =====================================================================================
@@ -254,7 +264,9 @@
     moreOpenIds: new Set(),
     cfgTab: "frame",       // "frame" | "tool" | "speed" | "bridge" | "json"
     rtDirty: false,
-    drawing: null,         // [[x,y], ...] enquanto desenha caminho livre
+    drawing: null,         // true enquanto modo desenho está ativo
+    drawStrokes: [],       // [{ points: [[x,y], ...], closed: false, freehand: false, finished: false }]
+    drawRestore: null,     // { view, robotVisible } ao entrar no modo desenho
     cam: { tx: 350, ty: 0, tz: -13.7, yaw: -55, pitch: 32, dist: 1400, fov: 20 },
     view: "3d",
     hover: null,
@@ -265,6 +277,18 @@
     hlPoint: null,
     runningObjId: null,
     robotVisible: true,
+    showJoints: false,
+    palTab: "presets",     // "presets" | "shapes" | "actions"
+    presetKind: "line",    // "line" | "arc"
+    savedPlanes: [],
+    activePlaneSlug: "__base__",
+    plane3pt: { o: null, x: null, y: null },
+    waitCustomOpen: false,
+    waitUsingCustom: false,
+    telemetryLog: [],
+    telemetryT0: null,
+    telemetryRecording: true,
+    telemetryMetric: "temp",
     kin: { track: null, rig: null, liveQ: null, modelErr: null },
     leftTab: "seq",        // "cam" | "seq"
     camSource: "cad",      // "cad" | "vision"
@@ -383,7 +407,7 @@
     }
     syncJsonEditorIfOpen();
     scheduleCompile(immediate);
-    if (document.activeElement !== $("recipe-name")) $("recipe-name").value = state.recipe.name;
+    if ($("recipe-name") && document.activeElement !== $("recipe-name")) $("recipe-name").value = state.recipe.name;
   }
   function undo() {
     pushHistoryNow();
@@ -525,7 +549,19 @@
   }
 
   function contentBounds() {
+    const { R, origin, fwd, side, k, halfD, halfW } = cellFrameBasis();
     const pts = [];
+    if (state.drawing) {
+      // No modo desenho, centraliza exclusivamente na area util do tampo da Bancada de Selagem
+      for (const sx of [-halfD, halfD]) {
+        for (const sy of [-halfW, halfW]) {
+          pts.push(add(add(origin, mul(fwd, sx)), mul(side, sy)));
+        }
+      }
+      const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+      for (const p of pts) for (let i = 0; i < 3; i++) { lo[i] = Math.min(lo[i], p[i]); hi[i] = Math.max(hi[i], p[i]); }
+      return { lo, hi };
+    }
     for (const s of state.compiled?.segments || []) for (const p of s.points_base) pts.push(p);
     if (state.scene && state.scene.bounds) {
       const fr = frameJS();
@@ -538,9 +574,15 @@
       const fr = frameJS();
       pts.push(fr.toBase(-120, -80, 0), fr.toBase(120, 80, 0));
     }
+    for (const sx of [-halfD, halfD]) {
+      for (const sy of [-halfW * 0.85, halfW * 0.85]) {
+        const c = add(add(origin, mul(fwd, sx)), mul(side, sy));
+        pts.push(c);
+        if (robotOn()) pts.push([c[0], c[1], c[2] - 580 * k]);
+      }
+    }
     if (robotOn()) {
-      const R = visRig();
-      pts.push(R.B, [R.B[0], R.B[1], R.B[2] + 0.62 * R.reach]);
+      pts.push(R.B, [R.B[0], R.B[1], R.B[2] + 0.62 * R.reach], [R.B[0], R.B[1], R.B[2] - 780 * k]);
     }
     const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
     for (const p of pts) for (let i = 0; i < 3; i++) { lo[i] = Math.min(lo[i], p[i]); hi[i] = Math.max(hi[i], p[i]); }
@@ -659,9 +701,11 @@
         H.push({ id: "k", p: [o.x0 + kx, o.y0 + ky], label: `${fmt(o.width)} × ${fmt(o.height)}`, set: (ob, x, y, L) => { const [u, v] = rot(x - ob.x0, y - ob.y0, -(ob.angle_deg || 0)); ob.width = Math.max(5, L(u)); ob.height = Math.max(5, L(v)); } });
         break;
       }
-      case "polyline_spline":
-        (o.points || []).forEach((p, i) => H.push({ id: `p${i}`, p: [p[0], p[1]], label: `P${i + 1}`, set: (ob, x, y, L) => { ob.points[i] = [L(x), L(y)]; } }));
+      case "polyline_spline": {
+        const [cx, cy] = objectCenterLocal(o);
+        center(cx, cy, "Mover");
         break;
+      }
       case "move_pose":
         if (!o.in_base) H.push({ id: "p", p: [o.pose.x, o.pose.y], label: `Z ${fmt(o.pose.z)}`, set: (ob, x, y, L) => { ob.pose.x = L(x); ob.pose.y = L(y); } });
         break;
@@ -717,7 +761,7 @@
       }
     }
     if (Number.isFinite(L.max_wait_s)) {
-      $("p-prepress").max = String(L.max_wait_s);
+      $("p-prepress").max = String(Math.max(1000, L.max_wait_s));
     }
     const pins = Array.isArray(L.allowed_do_pins) ? L.allowed_do_pins : null;
     if (pins && pins.length) {
@@ -1058,13 +1102,20 @@
   function setInspectorTab(tab) {
     state.inspectorTab = tab;
     const isProps = tab === "props";
+    const isPoints = tab === "points";
+    const isTelem = tab === "telemetry";
     $("tab-props").classList.toggle("active", isProps);
     $("tab-props").setAttribute("aria-selected", String(isProps));
-    $("tab-points").classList.toggle("active", !isProps);
-    $("tab-points").setAttribute("aria-selected", String(!isProps));
+    $("tab-points").classList.toggle("active", isPoints);
+    $("tab-points").setAttribute("aria-selected", String(isPoints));
+    if ($("tab-telemetry")) {
+      $("tab-telemetry").classList.toggle("active", isTelem);
+      $("tab-telemetry").setAttribute("aria-selected", String(isTelem));
+    }
     $("pane-props").hidden = !isProps;
-    $("pane-points").hidden = isProps;
-    if (!isProps) {
+    $("pane-points").hidden = !isPoints;
+    if ($("pane-telemetry")) $("pane-telemetry").hidden = !isTelem;
+    if (isPoints) {
       if (!state.showPoints) {
         state.showPoints = true;
         $("v-points").classList.add("active");
@@ -1072,6 +1123,8 @@
         requestRender();
       }
       renderPointsPanel();
+    } else if (isTelem) {
+      renderTelemetryPanel();
     }
   }
 
@@ -1531,9 +1584,138 @@
     setTimeout(() => fitView(), 160);
   }
 
+  function addBatchObjects(objs) {
+    if (!Array.isArray(objs) || !objs.length) return;
+    let firstId = null;
+    for (const raw of objs) {
+      const spec = TYPES[raw.type];
+      if (!spec) continue;
+      const o = { ...raw, id: newId() };
+      if (!firstId) firstId = o.id;
+      state.recipe.objects.push(o);
+    }
+    if (!firstId) return;
+    state.selectedId = firstId;
+    if (state.inspectorCollapsed) setInspectorCollapsed(false);
+    setInspectorTab("props");
+    changed({ rerender: true, immediate: true });
+    setTimeout(() => fitView(), 160);
+  }
+
   // =====================================================================================
-  // Paleta, exemplos, receitas
+  // Paleta, Trajetórias Prontas, exemplos e receitas
   // =====================================================================================
+  function setPaletteTab(tab) {
+    state.palTab = ["presets", "shapes", "actions"].includes(tab) ? tab : "presets";
+    document.querySelectorAll(".pal-tab").forEach((b) => {
+      const on = b.dataset.palTab === state.palTab;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", String(on));
+    });
+    ["presets", "shapes", "actions"].forEach((k) => {
+      const p = $(`pal-pane-${k}`);
+      if (p) p.hidden = k !== state.palTab;
+    });
+  }
+
+  function setPresetKind(kind) {
+    state.presetKind = kind === "arc" ? "arc" : "line";
+    $("preset-form-line").hidden = state.presetKind !== "line";
+    $("preset-form-arc").hidden = state.presetKind !== "arc";
+    $("preset-kind-seg").querySelectorAll("button").forEach((b) => {
+      const on = b.dataset.preset === state.presetKind;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+  }
+
+  function computeLinearBeads() {
+    const count = Math.max(1, Math.min(50, Math.round(parseFloat($("pr-line-count")?.value || "3") || 1)));
+    const len = Math.max(1, parseFloat($("pr-line-len")?.value || "100") || 100);
+    const spacing = parseFloat($("pr-line-spacing")?.value || "25");
+    const sp = Number.isFinite(spacing) ? spacing : 25;
+    const axis = $("pr-line-axis")?.value === "y" ? "y" : "x";
+    const x0 = parseFloat($("pr-line-x")?.value || "0");
+    const y0 = parseFloat($("pr-line-y")?.value || "0");
+    const z0 = parseFloat($("pr-line-z")?.value || "0");
+    const sx = Number.isFinite(x0) ? x0 : 0;
+    const sy = Number.isFinite(y0) ? y0 : 0;
+    const sz = Number.isFinite(z0) ? z0 : 0;
+    const items = [];
+    for (let i = 0; i < count; i++) {
+      const x1 = axis === "x" ? sx : sx + i * sp;
+      const y1 = axis === "x" ? sy + i * sp : sy;
+      const x2 = axis === "x" ? x1 + len : x1;
+      const y2 = axis === "x" ? y1 : y1 + len;
+      items.push({
+        type: "line",
+        name: count > 1 ? `Cordão Retilíneo ${i + 1}/${count}` : "Cordão Retilíneo",
+        x1: +x1.toFixed(2),
+        y1: +y1.toFixed(2),
+        x2: +x2.toFixed(2),
+        y2: +y2.toFixed(2),
+        z_offset_mm: +sz.toFixed(2),
+      });
+    }
+    return items;
+  }
+
+  function computeArcBeads() {
+    const count = Math.max(1, Math.min(50, Math.round(parseFloat($("pr-arc-count")?.value || "3") || 1)));
+    const radius = Math.max(1, parseFloat($("pr-arc-radius")?.value || "45") || 45);
+    const spacing = parseFloat($("pr-arc-spacing")?.value || "25");
+    const sp = Number.isFinite(spacing) ? spacing : 25;
+    const dir = $("pr-arc-dir")?.value || "y";
+    const sDeg = parseFloat($("pr-arc-start")?.value ?? "0");
+    const eDeg = parseFloat($("pr-arc-end")?.value ?? "180");
+    const startDeg = Number.isFinite(sDeg) ? sDeg : 0;
+    const endDeg = Number.isFinite(eDeg) ? eDeg : 180;
+    const x0 = parseFloat($("pr-arc-x")?.value || "0");
+    const y0 = parseFloat($("pr-arc-y")?.value || "0");
+    const z0 = parseFloat($("pr-arc-z")?.value || "0");
+    const sx = Number.isFinite(x0) ? x0 : 0;
+    const sy = Number.isFinite(y0) ? y0 : 0;
+    const sz = Number.isFinite(z0) ? z0 : 0;
+    const items = [];
+    for (let i = 0; i < count; i++) {
+      const cx = dir === "x" ? sx + i * sp : sx;
+      const cy = dir === "y" ? sy + i * sp : sy;
+      const r = dir === "radial" ? Math.max(2, radius + i * sp) : radius;
+      items.push({
+        type: "arc",
+        name: count > 1 ? `Cordão em Arco ${i + 1}/${count}` : "Cordão em Arco",
+        cx: +cx.toFixed(2),
+        cy: +cy.toFixed(2),
+        radius: +r.toFixed(2),
+        start_deg: startDeg,
+        end_deg: endDeg,
+        ccw: true,
+        use_move_arc: false,
+        z_offset_mm: +sz.toFixed(2),
+      });
+    }
+    return items;
+  }
+
+  function updatePresetPreviews() {
+    const lp = $("pr-line-preview");
+    if (lp) {
+      const lines = computeLinearBeads();
+      lp.replaceChildren(...lines.map((o, idx) => el("div", { cls: "preset-preview-row" }, [
+        el("b", { text: `Filete ${idx + 1}` }),
+        el("span", { text: `(${fmt(o.x1, 1)}, ${fmt(o.y1, 1)}, ${fmt(o.z_offset_mm, 1)}) → (${fmt(o.x2, 1)}, ${fmt(o.y2, 1)}, ${fmt(o.z_offset_mm, 1)}) mm` }),
+      ])));
+    }
+    const ap = $("pr-arc-preview");
+    if (ap) {
+      const arcs = computeArcBeads();
+      ap.replaceChildren(...arcs.map((o, idx) => el("div", { cls: "preset-preview-row" }, [
+        el("b", { text: `Arco ${idx + 1}` }),
+        el("span", { text: `Centro (${fmt(o.cx, 1)}, ${fmt(o.cy, 1)}, ${fmt(o.z_offset_mm, 1)}) · R ${fmt(o.radius, 1)} mm · ${fmt(o.start_deg)}°→${fmt(o.end_deg)}°` }),
+      ])));
+    }
+  }
+
   function buildPalette() {
     const mkTile = (type, isAction = false) => {
       const t = TYPES[type];
@@ -1544,6 +1726,35 @@
     };
     $("pal-shapes").replaceChildren(...SHAPE_ORDER.map((type) => mkTile(type, false)));
     $("pal-actions").replaceChildren(...ACTION_ORDER.map((type) => mkTile(type, true)));
+
+    document.querySelectorAll(".pal-tab").forEach((b) => {
+      b.addEventListener("click", () => setPaletteTab(b.dataset.palTab));
+    });
+    $("preset-kind-seg").querySelectorAll("button").forEach((b) => {
+      b.addEventListener("click", () => setPresetKind(b.dataset.preset));
+    });
+    ["pr-line-count", "pr-line-len", "pr-line-spacing", "pr-line-axis", "pr-line-x", "pr-line-y", "pr-line-z",
+      "pr-arc-count", "pr-arc-radius", "pr-arc-spacing", "pr-arc-dir", "pr-arc-start", "pr-arc-end", "pr-arc-x", "pr-arc-y", "pr-arc-z"
+    ].forEach((id) => {
+      const elIn = $(id);
+      if (elIn) elIn.addEventListener("input", updatePresetPreviews);
+      if (elIn && elIn.tagName === "SELECT") elIn.addEventListener("change", updatePresetPreviews);
+    });
+    $("pr-line-add").addEventListener("click", () => {
+      const items = computeLinearBeads();
+      $("palette").hidden = true;
+      addBatchObjects(items);
+      toast(`${items.length} cordão(ões) retilíneo(s) adicionado(s) à sequência.`);
+    });
+    $("pr-arc-add").addEventListener("click", () => {
+      const items = computeArcBeads();
+      $("palette").hidden = true;
+      addBatchObjects(items);
+      toast(`${items.length} cordão(ões) em arco adicionado(s) à sequência.`);
+    });
+    setPaletteTab(state.palTab);
+    setPresetKind(state.presetKind);
+    updatePresetPreviews();
   }
 
   function loadRecipe(r, fit = true) {
@@ -1595,7 +1806,7 @@
     const name = inp.value.trim();
     if (!name) return;
     state.recipe.name = name;
-    $("recipe-name").value = name;
+    if ($("recipe-name")) $("recipe-name").value = name;
     try {
       const res = await api("POST", "/recipes", { name, recipe: state.recipe });
       toast(`Salvo em recipes/${res.slug}.json`);
@@ -1675,6 +1886,7 @@
     for (const [id, k] of Object.entries(PROC_BIND)) if (document.activeElement !== $(id)) $(id).value = String(p[k] ?? "");
     if (document.activeElement !== $("p-pin")) $("p-pin").value = String(p.makita_pin ?? 0);
     updatePinHint();
+    renderPlaneSelect();
     $("f-rottcp").checked = !!f.rotate_tcp_with_frame;
     if (document.activeElement !== $("f-tool")) $("f-tool").value = String(kinModel().tool);
     if (document.activeElement !== $("p-blend")) $("p-blend").value = p.blend_mm === null || p.blend_mm === undefined ? "" : String(p.blend_mm);
@@ -1692,11 +1904,235 @@
     $("frame-hint").textContent = FRAME_HINTS[f.mode] || "";
   }
 
+  function eulerZYXFromBasis(ux, uy, uz) {
+    // R = [ux, uy, uz] (colunas): extrai Rx, Ry, Rz em graus (R = Rz·Ry·Rx)
+    const sy = Math.max(-1, Math.min(1, -ux[2]));
+    const cy = Math.hypot(ux[0], ux[1]);
+    let rx, ry, rz;
+    if (cy > 1e-7) {
+      rx = Math.atan2(uy[2], uz[2]);
+      ry = Math.atan2(sy, cy);
+      rz = Math.atan2(ux[1], ux[0]);
+    } else {
+      rx = 0;
+      ry = Math.sign(sy || 1) * (Math.PI / 2);
+      rz = Math.atan2(-uy[0], uy[1]);
+    }
+    const wrap = (d) => {
+      const a = ((((d * 180) / Math.PI) + 180) % 360 + 360) % 360 - 180;
+      return Math.abs(a + 180) < 1e-4 ? 180 : +a.toFixed(2);
+    };
+    return [wrap(rx), wrap(ry), wrap(rz)];
+  }
+
+  function frameMatchesPlane(f, p) {
+    const eq = (a, b) => Math.abs((+a || 0) - (+b || 0)) < 0.05;
+    if (p.mode === "base") return f.mode === "base" && eq(f.z, p.z);
+    return f.mode === p.mode && eq(f.x, p.x) && eq(f.y, p.y) && eq(f.z, p.z)
+      && eq(f.rx, p.rx) && eq(f.ry, p.ry) && eq(f.rz, p.rz);
+  }
+
+  function builtinPlanes() {
+    return [
+      { slug: "__base__", name: "Plano da Base", mode: "base", x: 0, y: 0, z: -13.7, rx: 0, ry: 0, rz: 0, builtin: true },
+    ];
+  }
+
+  function renderPlaneSelect() {
+    const sel = $("plane-select");
+    if (!sel || !state.recipe) return;
+    const f = state.recipe.frame;
+    const all = [...builtinPlanes(), ...(state.savedPlanes || [])];
+    const matched = all.find((p) => frameMatchesPlane(f, p));
+    sel.replaceChildren();
+    for (const p of all) {
+      const coords = p.mode === "base"
+        ? `Z ${fmt(p.z, 1)} mm`
+        : `${fmt(p.x, 1)}, ${fmt(p.y, 1)}, ${fmt(p.z, 1)} mm`;
+      sel.appendChild(el("option", { text: `${p.name} (${coords})`, attrs: { value: p.slug } }));
+    }
+    if (!matched) {
+      sel.appendChild(el("option", { text: "Personalizado (atual)", attrs: { value: "__custom__" } }));
+      sel.value = "__custom__";
+    } else {
+      sel.value = matched.slug;
+    }
+    const delBtn = $("btn-plane-del");
+    if (delBtn) delBtn.disabled = !matched || !!matched.builtin;
+    const hint = $("plane-active-hint");
+    if (hint) {
+      hint.textContent = matched
+        ? `Ativo: ${matched.name}${matched.builtin ? "" : " (salvo)"}`
+        : "Ativo: coordenadas personalizadas nos campos abaixo.";
+    }
+  }
+
+  async function loadSavedPlanes() {
+    try {
+      const res = await api("GET", "/planes");
+      state.savedPlanes = Array.isArray(res.planes) ? res.planes : [];
+    } catch {
+      state.savedPlanes = [];
+    }
+    renderPlaneSelect();
+  }
+
+  function applyPlaneObject(p) {
+    if (!p || !state.recipe) return;
+    state.recipe.frame.mode = p.mode || "plane_6d";
+    state.recipe.frame.x = Number(p.x) || 0;
+    state.recipe.frame.y = Number(p.y) || 0;
+    state.recipe.frame.z = Number(p.z) || 0;
+    state.recipe.frame.rx = Number(p.rx) || 0;
+    state.recipe.frame.ry = Number(p.ry) || 0;
+    state.recipe.frame.rz = Number(p.rz) || 0;
+    syncSettings();
+    changed({ immediate: true });
+    setTimeout(() => fitView(), 160);
+  }
+
   function bindSettings() {
     document.querySelectorAll(".cfg-tab").forEach((b) => {
       b.addEventListener("click", () => setConfigTab(b.dataset.cfgTab));
     });
     $("settings-backdrop").addEventListener("click", () => setSettingsOpen(false));
+
+    const fillPlaneAddFields = (pose) => {
+      if (!pose) return;
+      $("pa-x").value = String(+(Number(pose.x || 0).toFixed(2)));
+      $("pa-y").value = String(+(Number(pose.y || 0).toFixed(2)));
+      $("pa-z").value = String(+(Number(pose.z || 0).toFixed(2)));
+      $("pa-rx").value = String(+(Number(pose.rx || 0).toFixed(2)));
+      $("pa-ry").value = String(+(Number(pose.ry || 0).toFixed(2)));
+      $("pa-rz").value = String(+(Number(pose.rz || 0).toFixed(2)));
+    };
+    const update3PtStatus = () => {
+      const { o, x, y } = state.plane3pt;
+      $("btn-p3-o").classList.toggle("captured", !!o);
+      $("btn-p3-x").classList.toggle("captured", !!x);
+      $("btn-p3-y").classList.toggle("captured", !!y);
+      const pts = [o ? "O ✓" : "O", x ? "+X ✓" : "+X", y ? "+Y ✓" : "+Y"].join(" · ");
+      $("plane-3pt-status").textContent = `Pontos capturados: ${pts}`;
+      if (o && x && y) {
+        const vx = sub(x, o), vy0 = sub(y, o);
+        if (Math.hypot(...vx) < 1 || Math.hypot(...vy0) < 1) {
+          $("plane-extract-status").className = "hint warn";
+          $("plane-extract-status").textContent = "Pontos muito próximos (< 1 mm) para calibrar o plano.";
+          return;
+        }
+        const ux = norm(vx);
+        const uzRaw = cross(ux, vy0);
+        if (Math.hypot(...uzRaw) < 1e-4) {
+          $("plane-extract-status").className = "hint warn";
+          $("plane-extract-status").textContent = "Os 3 pontos estão colineares; escolha um ponto +Y fora da reta O→+X.";
+          return;
+        }
+        const uz = norm(uzRaw);
+        const uy = cross(uz, ux);
+        const [rx, ry, rz] = eulerZYXFromBasis(ux, uy, uz);
+        fillPlaneAddFields({ x: o[0], y: o[1], z: o[2], rx, ry, rz });
+        $("plane-extract-status").className = "hint";
+        $("plane-extract-status").textContent = `Plano calibrado pelos 3 pontos do manipulador (Rx ${rx}°, Ry ${ry}°, Rz ${rz}°).`;
+      }
+    };
+
+    $("plane-select").addEventListener("change", () => {
+      const slug = $("plane-select").value;
+      if (slug === "__custom__") return;
+      const all = [...builtinPlanes(), ...(state.savedPlanes || [])];
+      const found = all.find((p) => p.slug === slug);
+      if (found) {
+        applyPlaneObject(found);
+        toast(`Plano ativo: ${found.name}`);
+      }
+    });
+    $("btn-plane-del").addEventListener("click", async () => {
+      const slug = $("plane-select").value;
+      if (!slug || slug.startsWith("__")) return;
+      try {
+        await api("DELETE", `/planes/${encodeURIComponent(slug)}`);
+        await loadSavedPlanes();
+        toast("Plano removido.");
+      } catch (err) { toast(err.message, true); }
+    });
+    $("btn-plane-add").addEventListener("click", () => {
+      const box = $("plane-add-box");
+      const opening = box.hidden;
+      box.hidden = !opening;
+      if (opening) {
+        $("plane-add-name").value = "";
+        $("plane-extract-status").className = "hint";
+        $("plane-extract-status").textContent = "Informe o nome do plano e extraia do manipulador ou preencha as coordenadas.";
+        fillPlaneAddFields(state.recipe.frame);
+        state.plane3pt = { o: null, x: null, y: null };
+        $("plane-3pt-box").hidden = true;
+        $("btn-plane-3pt-toggle").setAttribute("aria-expanded", "false");
+        update3PtStatus();
+        setTimeout(() => $("plane-add-name").focus(), 20);
+      }
+    });
+    $("btn-plane-cancel").addEventListener("click", () => { $("plane-add-box").hidden = true; });
+    $("btn-plane-3pt-toggle").addEventListener("click", () => {
+      const box = $("plane-3pt-box");
+      box.hidden = !box.hidden;
+      $("btn-plane-3pt-toggle").setAttribute("aria-expanded", String(!box.hidden));
+      update3PtStatus();
+    });
+    const capturePt = (slot) => {
+      const p = state.status?.live_pose;
+      if (!p) { toast("Sem pose do manipulador no momento.", true); return; }
+      state.plane3pt[slot] = [p.x, p.y, p.z];
+      update3PtStatus();
+    };
+    $("btn-p3-o").addEventListener("click", () => capturePt("o"));
+    $("btn-p3-x").addEventListener("click", () => capturePt("x"));
+    $("btn-p3-y").addEventListener("click", () => capturePt("y"));
+    $("btn-plane-extract").addEventListener("click", async () => {
+      const name = $("plane-add-name").value.trim();
+      if (!name) {
+        toast("Digite o nome do plano antes de extrair.", true);
+        $("plane-add-name").focus();
+        return;
+      }
+      try {
+        const res = await api("POST", "/planes/extract", { name });
+        const stEl = $("plane-extract-status");
+        if (res.found_by_name && res.plane) {
+          fillPlaneAddFields(res.plane);
+          stEl.className = "hint";
+          stEl.textContent = res.message;
+        } else if (res.live_pose) {
+          fillPlaneAddFields(res.live_pose);
+          stEl.className = "hint warn";
+          stEl.textContent = res.message;
+        } else {
+          stEl.className = "hint warn";
+          stEl.textContent = res.message;
+        }
+      } catch (err) { toast(err.message, true); }
+    });
+    $("btn-plane-save").addEventListener("click", async () => {
+      const name = $("plane-add-name").value.trim();
+      if (!name) {
+        toast("Informe o nome do plano.", true);
+        $("plane-add-name").focus();
+        return;
+      }
+      const x = parseFloat($("pa-x").value) || 0;
+      const y = parseFloat($("pa-y").value) || 0;
+      const z = parseFloat($("pa-z").value) || 0;
+      const rx = parseFloat($("pa-rx").value) || 0;
+      const ry = parseFloat($("pa-ry").value) || 0;
+      const rz = parseFloat($("pa-rz").value) || 0;
+      const mode = Math.abs(rx) > 0.01 || Math.abs(ry) > 0.01 ? "plane_6d" : "local_2d";
+      try {
+        const res = await api("POST", "/planes", { name, mode, x, y, z, rx, ry, rz, source: "studio" });
+        await loadSavedPlanes();
+        applyPlaneObject(res.plane);
+        $("plane-add-box").hidden = true;
+        toast(`Plano “${res.plane.name}” salvo e ativado.`);
+      } catch (err) { toast(err.message, true); }
+    });
 
     for (const [id, k] of Object.entries(FRAME_BIND)) {
       $(id).addEventListener("input", () => {
@@ -1715,6 +2151,8 @@
           const maxAcc = state.status?.safety_limits?.max_linear_acc_mm_s2 || state.compiled?.safety_limits?.max_linear_acc_mm_s2 || 500;
           state.recipe.process.approach_acc_mm_s2 = Math.min(state.recipe.process.approach_acc_mm_s2 || 300, maxAcc);
         }
+        if (k === "pre_press_s") syncDepositionControls();
+        if (k === "makita_pin") updateMakitaOutputPill();
         changed({ rerender: k === "cutoff_pct" });
       });
     }
@@ -1722,6 +2160,7 @@
       const n = parseInt($("p-pin").value, 10);
       if (Number.isInteger(n) && n >= 0 && n <= 15) {
         state.recipe.process.makita_pin = n;
+        updateMakitaOutputPill();
         changed();
       }
       updatePinHint();
@@ -1850,9 +2289,77 @@
     }
   }
 
+  const WAIT_PRESETS = [0, 0.1, 0.25, 0.5, 1, 1.5, 2, 3, 5];
+  const fmtWait = (v) => String(Math.round(Number(v) * 1000) / 1000).replace(".", ",");
+
+  function syncDepositionControls() {
+    if (!state.recipe) return;
+    const proc = state.recipe.process || {};
+    const on = !!proc.use_makita;
+    $("makita-master").checked = on;
+    const box = $("deposition-box");
+    if (box) box.classList.toggle("active", on);
+    const sub = $("makita-master-sub");
+    if (sub) {
+      sub.textContent = on
+        ? "Liga no 1º ponto, ativa Wait e desliga no fim"
+        : "Não depositar — apenas movimentar o robô";
+    }
+    const waitRow = $("deposition-wait-row");
+    if (waitRow) waitRow.classList.toggle("disabled", !on);
+
+    const wVal = Math.max(0, Math.min(1000, Number(proc.pre_press_s ?? 0.25)));
+    const sel = $("makita-wait-select");
+    const custOpt = $("makita-wait-custom-opt");
+    const custWrap = $("makita-wait-custom-wrap");
+    const custIn = $("makita-wait-custom");
+    const editBtn = $("makita-wait-edit");
+    const applyBtn = $("makita-wait-apply");
+    const match = WAIT_PRESETS.find((v) => Math.abs(v - wVal) < 1e-4);
+    const useCustom = state.waitCustomOpen || state.waitUsingCustom || match === undefined;
+
+    if (custOpt) {
+      custOpt.textContent = useCustom ? `${fmtWait(wVal)} s (Outro)` : "Outro…";
+    }
+    if (sel) {
+      sel.disabled = !on;
+      sel.value = useCustom ? "custom" : String(match);
+    }
+    if (custWrap) custWrap.hidden = !state.waitCustomOpen;
+    if (editBtn) {
+      editBtn.hidden = state.waitCustomOpen || !useCustom;
+      editBtn.disabled = !on;
+    }
+    if (applyBtn) applyBtn.disabled = !on;
+    if (custIn) {
+      custIn.disabled = !on;
+      if (!state.waitCustomOpen && document.activeElement !== custIn) custIn.value = String(wVal);
+    }
+  }
+
+  function updateMakitaOutputPill() {
+    const pill = $("makita-do-pill");
+    const txt = $("makita-do-text");
+    if (!pill || !txt) return;
+    const pin = state.recipe?.process?.makita_pin ?? 0;
+    let on = false;
+    let phase = "";
+    if (simActive()) {
+      const smp = simSample(state.sim.t);
+      on = !!(smp && smp.s && smp.s.makita_on);
+      if (on) phase = smp.s.kind === "dwell" ? " · Wait" : " · Dep.";
+    } else {
+      on = !!state.status?.makita_on;
+    }
+    pill.className = `makita-do-pill ${on ? "on" : "off"}`;
+    txt.textContent = `Makita DO ${pin}: ${on ? "ATIVA" : "OFF"}${phase}`;
+    pill.title = `Saída digital (DO ${pin}) da pistola Makita: ${on ? "ATIVA" : "DESATIVADA"}${phase}`;
+  }
+
   function syncAllFromState() {
-    $("recipe-name").value = state.recipe.name;
-    $("makita-master").checked = !!state.recipe.process.use_makita;
+    if ($("recipe-name")) $("recipe-name").value = state.recipe.name;
+    syncDepositionControls();
+    updateMakitaOutputPill();
     syncSettings();
     syncLoop();
     renderSequence();
@@ -2103,8 +2610,11 @@
   }
 
   const HCR_COLORS = {
-    black: [62, 64, 70], orange: [240, 108, 28], ring: [24, 24, 26], accent: [240, 108, 28],
-    steel: [176, 182, 190], led: [52, 211, 120], makita: [0, 133, 145], clear: [214, 224, 232], nozzle: [236, 240, 244],
+    black: [54, 57, 64], darkCap: [34, 36, 42], orange: [242, 108, 26], ring: [24, 25, 28], accent: [242, 108, 26],
+    steel: [184, 190, 198], steelDark: [122, 128, 138], led: [52, 211, 120],
+    redHead: [210, 34, 38], redDark: [158, 22, 26],
+    makita: [0, 138, 148], makitaDark: [0, 96, 104], rubber: [38, 41, 46],
+    clear: [224, 231, 238], tube: [164, 172, 180], nozzle: [240, 244, 248],
   };
   const ghostCanvas = document.createElement("canvas");
   const trigCache = new Map();
@@ -2156,56 +2666,344 @@
     if (opts.cap0 !== false) out.push({ pts: ringA.slice().reverse(), n: mul(a, -1), color: opts.capColor || color, gloss: 0.2, alpha });
     if (opts.cap1 !== false) out.push({ pts: ringB, n: a, color: opts.capColor || color, gloss: 0.2, alpha });
   }
+  function _pushOrientedPoly(out, pts, n, color, gloss, alpha) {
+    const e1 = sub(pts[1], pts[0]), e2 = sub(pts[2], pts[0]);
+    const cr = cross(e1, e2);
+    const oriented = dot(cr, n) >= 0 ? pts : pts.slice().reverse();
+    out.push({ pts: oriented, n, color, gloss, alpha });
+  }
+  function boxPolys(out, origin, ux, uy, uz, x0, x1, y0, y1, z0, z1, color, opts = {}) {
+    const [xa, xb] = x0 <= x1 ? [x0, x1] : [x1, x0];
+    const [ya, yb] = y0 <= y1 ? [y0, y1] : [y1, y0];
+    const [za, zb] = z0 <= z1 ? [z0, z1] : [z1, z0];
+    const pt = (x, y, z) => [
+      origin[0] + ux[0] * x + uy[0] * y + uz[0] * z,
+      origin[1] + ux[1] * x + uy[1] * y + uz[1] * z,
+      origin[2] + ux[2] * x + uy[2] * y + uz[2] * z,
+    ];
+    const p000 = pt(xa, ya, za), p100 = pt(xb, ya, za), p110 = pt(xb, yb, za), p010 = pt(xa, yb, za);
+    const p001 = pt(xa, ya, zb), p101 = pt(xb, ya, zb), p111 = pt(xb, yb, zb), p011 = pt(xa, yb, zb);
+    const gloss = opts.gloss ?? 0.35, alpha = opts.alpha ?? 1;
+    const capC = opts.capColor || color;
+    const faces = [
+      [[p000, p010, p110, p100], mul(uz, -1), capC],
+      [[p001, p101, p111, p011], uz, capC],
+      [[p000, p100, p101, p001], mul(uy, -1), color],
+      [[p010, p011, p111, p110], uy, color],
+      [[p000, p001, p011, p010], mul(ux, -1), color],
+      [[p100, p110, p111, p101], ux, color],
+    ];
+    for (const [pts, n, c] of faces) _pushOrientedPoly(out, pts, n, c, gloss, alpha);
+  }
+  function prismTriPolys(out, origin, ux, uy, uz, xBase, xTip, y0, y1, zTop, zBot, color, opts = {}) {
+    // Prisma triangular (suporte/nervura frontal do Efetuador N2) com normais sempre apontando para fora
+    const [ya, yb] = y0 <= y1 ? [y0, y1] : [y1, y0];
+    const [zt, zb] = zTop <= zBot ? [zTop, zBot] : [zBot, zTop];
+    const pt = (x, y, z) => [
+      origin[0] + ux[0] * x + uy[0] * y + uz[0] * z,
+      origin[1] + ux[1] * x + uy[1] * y + uz[1] * z,
+      origin[2] + ux[2] * x + uy[2] * y + uz[2] * z,
+    ];
+    const a0 = pt(xBase, ya, zt), b0 = pt(xBase, ya, zb), c0 = pt(xTip, ya, zb);
+    const a1 = pt(xBase, yb, zt), b1 = pt(xBase, yb, zb), c1 = pt(xTip, yb, zb);
+    const center = pt((xBase + xBase + xTip) / 3, (ya + yb) / 2, (zt + zb + zb) / 3);
+    const gloss = opts.gloss ?? 0.35, alpha = opts.alpha ?? 1;
+    const rawFaces = [
+      [[a0, b0, c0], color],
+      [[a1, c1, b1], color],
+      [[a0, b0, b1, a1], color],
+      [[b0, c0, c1, b1], shade(color, 0.88)],
+      [[a0, a1, c1, c0], shade(color, 0.94)],
+    ];
+    for (const [pts, c] of rawFaces) {
+      let n = norm(cross(sub(pts[1], pts[0]), sub(pts[2], pts[0])));
+      const fc = [
+        pts.reduce((s, p) => s + p[0], 0) / pts.length,
+        pts.reduce((s, p) => s + p[1], 0) / pts.length,
+        pts.reduce((s, p) => s + p[2], 0) / pts.length,
+      ];
+      if (dot(n, sub(fc, center)) < 0) n = mul(n, -1);
+      _pushOrientedPoly(out, pts, n, c, gloss, alpha);
+    }
+  }
   function jointHousing(out, center, axis, from, to, r, color, ringColor) {
     const a = norm(axis);
     const p0 = add(center, mul(a, from)), p1 = add(center, mul(a, to));
-    const ch = Math.min(9, r * 0.16, (to - from) * 0.2);
-    const capColor = shade(color, 0.78);
+    const ch = Math.min(10, r * 0.18, (to - from) * 0.22);
+    const capColor = shade(color, 0.72);
     cylinderPolys(out, p0, add(p0, mul(a, ch)), r - ch, r, color, { cap1: false, capColor, gloss: 0.5 });
-    cylinderPolys(out, add(p0, mul(a, ch)), add(p1, mul(a, -ch)), r, r, color, { cap0: false, cap1: false, gloss: 0.5 });
+    cylinderPolys(out, add(p0, mul(a, ch)), add(p1, mul(a, -ch)), r, r, color, { cap0: false, cap1: false, gloss: 0.55 });
     cylinderPolys(out, add(p1, mul(a, -ch)), p1, r, r - ch, color, { cap0: false, capColor, gloss: 0.5 });
-    const w = Math.min(8, (to - from) * 0.08);
-    cylinderPolys(out, add(p0, mul(a, ch * 0.5)), add(p0, mul(a, ch * 0.5 + w)), r + 1, r + 1, ringColor, { cap0: false, cap1: false, gloss: 0.2 });
-    cylinderPolys(out, add(p1, mul(a, -ch * 0.5 - w)), add(p1, mul(a, -ch * 0.5)), r + 1, r + 1, ringColor, { cap0: false, cap1: false, gloss: 0.2 });
+    // Tampas centrais escuras com acabamento metalico nas extremidades das juntas Hanwha
+    cylinderPolys(out, add(p0, mul(a, -2.5)), p0, (r - ch) * 0.72, (r - ch) * 0.78, HCR_COLORS.darkCap, { cap1: false, gloss: 0.65 });
+    cylinderPolys(out, p1, add(p1, mul(a, 2.5)), (r - ch) * 0.78, (r - ch) * 0.72, HCR_COLORS.darkCap, { cap0: false, gloss: 0.65 });
+    const w = Math.min(8, (to - from) * 0.085);
+    cylinderPolys(out, add(p0, mul(a, ch * 0.55)), add(p0, mul(a, ch * 0.55 + w)), r + 1.1, r + 1.1, ringColor, { cap0: false, cap1: false, gloss: 0.25 });
+    cylinderPolys(out, add(p1, mul(a, -ch * 0.55 - w)), add(p1, mul(a, -ch * 0.55)), r + 1.1, r + 1.1, ringColor, { cap0: false, cap1: false, gloss: 0.25 });
   }
   function hcr14Mesh(q, makitaOn) {
     const R = visRig();
     const model = R.model, k = R.S;
     const { frames } = KIN.fk(model, q);
     const O = frames.map((T) => [T[3] + R.B[0], T[7] + R.B[1], T[11] + R.B[2]]);
+    const X = frames.map((T) => [T[0], T[4], T[8]]);
+    const Y = frames.map((T) => [T[1], T[5], T[9]]);
     const Z = frames.map((T) => [T[2], T[6], T[10]]);
     const C = HCR_COLORS;
     const n = Z[1];
     const offUpper = 1.02 * model.d4, offFore = 0.24 * model.d4;
     const P = [];
+    // ---- Base HCR-14 (Body HCR14 AREA R02: base Ø190 mm, altura J2 207 mm, caixa traseira de cabo) ----
     const base = (z) => [R.B[0], R.B[1], R.B[2] + z];
-    cylinderPolys(P, base(0), base(22 * k), 92 * k, 92 * k, C.ring, { gloss: 0.2 });
-    cylinderPolys(P, base(22 * k), base(model.d1 - 40 * k), 76 * k, 74 * k, C.black, { gloss: 0.4 });
-    cylinderPolys(P, base(60 * k), base(66 * k), 77 * k, 77 * k, C.accent, { cap0: false, cap1: false });
-    jointHousing(P, O[1], n, -78 * k, offUpper + 62 * k, 78 * k, C.black, C.accent);
-    cylinderPolys(P, add(O[1], mul(n, offUpper)), add(O[2], mul(n, offUpper)), 54 * k, 50 * k, C.black, { cap0: false, cap1: false, gloss: 0.5 });
-    jointHousing(P, O[2], n, offFore - 56 * k, offUpper + 56 * k, 62 * k, C.black, C.accent);
-    cylinderPolys(P, add(O[2], mul(n, offFore)), add(O[3], mul(n, offFore)), 43 * k, 40 * k, C.orange, { cap0: false, cap1: false, gloss: 0.55 });
-    jointHousing(P, O[3], Z[3], offFore - 46 * k, model.d4 + 44 * k, 46 * k, C.orange, C.ring);
+    cylinderPolys(P, base(0), base(14 * k), 98 * k, 96 * k, C.ring, { gloss: 0.25 });
+    cylinderPolys(P, base(14 * k), base(26 * k), 96 * k, 84 * k, C.darkCap, { cap0: false, gloss: 0.4 });
+    cylinderPolys(P, base(26 * k), base(model.d1 - 36 * k), 80 * k, 75 * k, C.black, { gloss: 0.45 });
+    cylinderPolys(P, base(54 * k), base(62 * k), 81.5 * k, 81.5 * k, C.accent, { cap0: false, cap1: false, gloss: 0.35 });
+    cylinderPolys(P, base(model.d1 - 44 * k), base(model.d1 - 36 * k), 76.5 * k, 76.5 * k, C.ring, { cap0: false, cap1: false });
+    // Caixa traseira de entrada de cabos na base
+    boxPolys(P, R.B, [1, 0, 0], [0, 1, 0], [0, 0, 1], -116 * k, -72 * k, -26 * k, 26 * k, 4 * k, 46 * k, C.darkCap, { gloss: 0.3 });
+    // ---- J1/J2 (Ombro) + Braco Inferior (730 mm) ----
+    jointHousing(P, O[1], n, -78 * k, offUpper + 64 * k, 80 * k, C.black, C.accent);
+    const u0 = add(O[1], mul(n, offUpper)), u1 = add(O[2], mul(n, offUpper));
+    const uDir = norm(sub(u1, u0));
+    cylinderPolys(P, u0, add(u0, mul(uDir, 45 * k)), 60 * k, 54 * k, C.black, { cap0: false, cap1: false, gloss: 0.5 });
+    cylinderPolys(P, add(u0, mul(uDir, 45 * k)), add(u1, mul(uDir, -45 * k)), 54 * k, 50 * k, C.black, { cap0: false, cap1: false, gloss: 0.5 });
+    cylinderPolys(P, add(u1, mul(uDir, -45 * k)), u1, 50 * k, 54 * k, C.black, { cap0: false, cap1: false, gloss: 0.5 });
+    // ---- J3 (Cotovelo) + Antebraco Laranja Hanwha (690 mm) ----
+    jointHousing(P, O[2], n, offFore - 58 * k, offUpper + 58 * k, 64 * k, C.black, C.accent);
+    const f0 = add(O[2], mul(n, offFore)), f1 = add(O[3], mul(n, offFore));
+    const fDir = norm(sub(f1, f0));
+    cylinderPolys(P, f0, add(f0, mul(fDir, 40 * k)), 48 * k, 44 * k, C.orange, { cap0: false, cap1: false, gloss: 0.55 });
+    cylinderPolys(P, add(f0, mul(fDir, 40 * k)), add(f1, mul(fDir, -38 * k)), 44 * k, 40 * k, C.orange, { cap0: false, cap1: false, gloss: 0.58 });
+    cylinderPolys(P, add(f1, mul(fDir, -38 * k)), f1, 40 * k, 44 * k, C.orange, { cap0: false, cap1: false, gloss: 0.55 });
+    // ---- Punho J4, J5, J6 + Anel LED + Flange ISO Ø63 ----
+    jointHousing(P, O[3], Z[3], offFore - 48 * k, model.d4 + 44 * k, 47 * k, C.orange, C.ring);
     jointHousing(P, O[4], Z[4], -46 * k, model.d5 - 4 * k, 46 * k, C.orange, C.ring);
     jointHousing(P, O[5], Z[5], -44 * k, model.d6 - 16 * k, 45 * k, C.orange, C.ring);
-    const z6 = Z[6];
-    cylinderPolys(P, add(O[6], mul(z6, -16 * k)), add(O[6], mul(z6, -6 * k)), 44 * k, 44 * k, C.led, { cap0: false, cap1: false, gloss: 0.6 });
-    cylinderPolys(P, add(O[6], mul(z6, -6 * k)), O[6], 40 * k, 40 * k, C.steel, { gloss: 0.8 });
-    const L = model.tool, nz = Math.min(95 * k, L * 0.45);
-    const at = (d) => add(O[6], mul(z6, d));
-    const bodyEnd = Math.max(14 * k, L - nz);
-    cylinderPolys(P, at(0), at(Math.min(14 * k, bodyEnd)), 34 * k, 34 * k, C.ring, { gloss: 0.2 });
-    cylinderPolys(P, at(Math.min(14 * k, bodyEnd)), at(14 * k + 0.32 * Math.max(0, bodyEnd - 14 * k)), 31 * k, 31 * k, C.makita, { gloss: 0.5 });
-    cylinderPolys(P, at(14 * k + 0.32 * Math.max(0, bodyEnd - 14 * k)), at(bodyEnd), 27 * k, 27 * k, C.clear, { gloss: 0.7, capColor: C.ring });
-    cylinderPolys(P, at(bodyEnd), at(L), 11 * k, 2.5 * k, makitaOn ? [234, 88, 12] : C.nozzle, { cap1: false, gloss: 0.6, seg: 12 });
+    const x6 = X[6], y6 = Y[6], z6 = Z[6];
+    cylinderPolys(P, add(O[6], mul(z6, -16 * k)), add(O[6], mul(z6, -7 * k)), 44 * k, 44 * k, C.led, { cap0: false, cap1: false, gloss: 0.7 });
+    cylinderPolys(P, add(O[6], mul(z6, -7 * k)), O[6], 40 * k, 32 * k, C.steel, { gloss: 0.85 });
+
+    // ---- Efetuador Vermelho (CAD MONTAGEM DO EFETUADOR MENOR) + Pistola Makita DCG180 ----
+    // Mantem ponta exata do bico em O[6] + z6 * L (= TCP) para preservar 100% da cinematica e colisoes
+    const L = model.tool;
+    const sT = Math.min(1.18, Math.max(0.45, L / (415.4 * k)));
+    const u = k * sT;
+    const pt = (dx, dy, dz) => [
+      O[6][0] + x6[0] * dx + y6[0] * dy + z6[0] * dz,
+      O[6][1] + x6[1] * dx + y6[1] * dy + z6[1] * dz,
+      O[6][2] + x6[2] * dx + y6[2] * dy + z6[2] * dz,
+    ];
+    const nzLen = Math.min(92 * u, L * 0.32);
+    const tubeEnd = Math.max(68 * u, L - nzLen);
+    const tubeStart = Math.min(54 * u, tubeEnd * 0.25);
+
+    // 1. Cabecote Vermelho — Efetuador N1 (tambor/flange superior acoplado ao J6)
+    cylinderPolys(P, pt(0, 0, 0), pt(0, 0, 8 * u), 34 * u, 34 * u, C.ring, { gloss: 0.3, seg: 16 });
+    cylinderPolys(P, pt(0, 0, 8 * u), pt(0, 0, 62 * u), 44 * u, 42 * u, C.redHead, { gloss: 0.55, capColor: C.redDark, seg: 18 });
+    // Pescoço vermelho de ligacao do Efetuador N1 ao bloco vertical Efetuador N2
+    boxPolys(P, O[6], x6, y6, z6, -46 * u, 28 * u, -24 * u, 24 * u, 34 * u, 74 * u, C.redHead, { gloss: 0.45, capColor: C.redDark });
+
+    // 2. Cabecote Vermelho — Efetuador N2 (bloco principal + chapa de aluminio + nervura triangular frontal)
+    const n2End = Math.min(tubeEnd - 12 * u, 238 * u);
+    boxPolys(P, O[6], x6, y6, z6, -54 * u, -20 * u, -28 * u, 28 * u, 54 * u, n2End, C.redHead, { gloss: 0.48, capColor: C.redDark });
+    // Chapa de reforco de aluminio (Item 1) entre Efetuador N2 e tubo da pistola
+    boxPolys(P, O[6], x6, y6, z6, -24 * u, -19 * u, -22 * u, 22 * u, 58 * u, n2End - 4 * u, C.steel, { gloss: 0.8 });
+    // Suporte triangular / nervura frontal do Efetuador N2 (Item 3, apoio de sensor/reforco)
+    prismTriPolys(P, O[6], x6, y6, z6, -54 * u, -112 * u, -7 * u, 7 * u, n2End - 82 * u, n2End - 6 * u, C.redHead, { gloss: 0.42 });
+    boxPolys(P, O[6], x6, y6, z6, -118 * u, -52 * u, -24 * u, 24 * u, n2End - 10 * u, n2End, C.redDark, { gloss: 0.45 });
+
+    // 3. Duas Abracadeiras Bipartidas (Fixador da Pistola — Item 5) prendendo o tubo da bisnaga
+    const clampZ1 = tubeStart + 0.28 * (tubeEnd - tubeStart);
+    const clampZ2 = tubeStart + 0.72 * (tubeEnd - tubeStart);
+    for (const cz of [clampZ1, clampZ2]) {
+      cylinderPolys(P, pt(0, 0, cz - 11 * u), pt(0, 0, cz + 11 * u), 31 * u, 31 * u, C.redDark, { gloss: 0.42, seg: 16 });
+      boxPolys(P, O[6], x6, y6, z6, -26 * u, 20 * u, -32 * u, 32 * u, cz - 9 * u, cz + 9 * u, C.redHead, { gloss: 0.4 });
+    }
+
+    // 4. Tubo Porta-Cartucho + Bisnaga Tekbond + Porca Frontal + Bico Conico no TCP exato
+    cylinderPolys(P, pt(0, 0, tubeStart), pt(0, 0, tubeEnd - 18 * u), 26 * u, 26 * u, C.tube, { gloss: 0.65, capColor: C.steelDark, seg: 16 });
+    // Janela lateral destacando a bisnaga Tekbond branca no interior
+    boxPolys(P, O[6], x6, y6, z6, -4 * u, 27.5 * u, -10 * u, 10 * u, tubeStart + 22 * u, tubeEnd - 30 * u, C.clear, { gloss: 0.7 });
+    // Colarinho/porca frontal preta do aplicador
+    cylinderPolys(P, pt(0, 0, tubeEnd - 18 * u), pt(0, 0, tubeEnd), 27.5 * u, 20 * u, C.rubber, { gloss: 0.35, seg: 14 });
+    // Bico conico apontando exatamente no TCP O[6] + z6 * L
+    cylinderPolys(P, pt(0, 0, tubeEnd), pt(0, 0, L), 10.5 * u, 2.5 * u, makitaOn ? [234, 88, 12] : C.nozzle, { cap1: false, gloss: 0.65, seg: 12 });
+
+    // 5. Corpo Lateral da Pistola Makita DCG180 (verde-petroleo + empunhadura + gatilho + bateria 18V)
+    boxPolys(P, O[6], x6, y6, z6, 20 * u, 88 * u, -24 * u, 24 * u, 36 * u, 110 * u, C.makita, { gloss: 0.52, capColor: C.makitaDark });
+    // Detalhe emborrachado preto no topo/lateral do motor Makita
+    boxPolys(P, O[6], x6, y6, z6, 26 * u, 82 * u, -25.5 * u, 25.5 * u, 56 * u, 92 * u, C.rubber, { gloss: 0.25 });
+    // Cabo/empunhadura lateral da Makita + gatilho
+    boxPolys(P, O[6], x6, y6, z6, 86 * u, 162 * u, -14 * u, 14 * u, 58 * u, 92 * u, C.makita, { gloss: 0.48, capColor: C.rubber });
+    boxPolys(P, O[6], x6, y6, z6, 94 * u, 118 * u, -7 * u, 7 * u, 90 * u, 106 * u, C.rubber, { gloss: 0.25 });
+    // Bateria 18V Makita LXT preta na ponta do cabo
+    boxPolys(P, O[6], x6, y6, z6, 156 * u, 206 * u, -27 * u, 27 * u, 42 * u, 114 * u, C.rubber, { gloss: 0.38, capColor: C.darkCap });
+    boxPolys(P, O[6], x6, y6, z6, 152 * u, 160 * u, -24 * u, 24 * u, 48 * u, 108 * u, C.makitaDark, { gloss: 0.4 });
+
+    // 6. Cremalheira metalica do pistao + pegador em T preto saindo para cima (-Z6)
+    const rodTop = -135 * u;
+    cylinderPolys(P, pt(0, 0, rodTop), pt(0, 0, tubeStart), 4.2 * u, 4.2 * u, C.steel, { gloss: 0.85, seg: 10 });
+    boxPolys(P, O[6], x6, y6, z6, -24 * u, 24 * u, -8 * u, 8 * u, rodTop - 12 * u, rodTop + 2 * u, C.rubber, { gloss: 0.3 });
+
+    return P;
+  }
+
+  function cellFrameBasis() {
+    const R = visRig();
+    const fr = frameJS();
+    const origin = fr.toBase(0, 0, 0);
+    const dx = origin[0] - R.B[0], dy = origin[1] - R.B[1];
+    const len = Math.hypot(dx, dy);
+    const fwd = len > 1e-3 ? [dx / len, dy / len, 0] : [1, 0, 0];
+    const side = [-fwd[1], fwd[0], 0];
+    const up = [0, 0, 1];
+    const k = R.S;
+    // Garante que o tampo da bancada acomode todo o trajeto mantendo a proporcao CAD 1580 x 710 mm sem colidir com o pedestal
+    let maxFwd = 0, maxSide = 0;
+    for (const s of state.compiled?.segments || []) {
+      for (const p of s.points_base) {
+        const vx = p[0] - origin[0], vy = p[1] - origin[1];
+        maxFwd = Math.max(maxFwd, Math.abs(vx * fwd[0] + vy * fwd[1]));
+        maxSide = Math.max(maxSide, Math.abs(vx * side[0] + vy * side[1]));
+      }
+    }
+    const maxScaleNoClip = Math.max(k, (len - 210 * k) / 355);
+    const needScale = Math.max(k, (maxFwd + 32) / 355, (maxSide + 32) / 790);
+    const bk = Math.min(maxScaleNoClip, Math.min(1.42 * k, needScale));
+    return { R, origin, fwd, side, up, k, bk, halfD: 355 * bk, halfW: 790 * bk };
+  }
+
+  // Celula industrial do LEA/AMARC: Pedestal/suporte sob o HCR-14 + Bancada de Selagem (1580 x 710 mm)
+  // disposta a frente do robo com o lado maior (1580 mm) paralelo a frente do robo e topo alinhado ao plano de deposicao.
+  function cellEnvironmentMesh({ includePedestal = true } = {}) {
+    const { R, origin, fwd, side, up, k, halfD, halfW } = cellFrameBasis();
+    const P = [];
+    const H = 780 * k; // Altura do piso ate o topo da bancada / base do robo (~780 mm)
+
+    const COL = {
+      pedPlate: [58, 65, 76],
+      pedBody: [76, 84, 96],
+      pedDoor: [50, 56, 66],
+      pedBase: [48, 54, 64],
+      pedAccent: [234, 88, 12],
+      aluTop: [196, 204, 214],
+      aluRail: [174, 182, 192],
+      aluGroove: [92, 102, 114],
+      sidePanel: [38, 42, 48],
+      casterSteel: [122, 130, 140],
+      casterWheel: [34, 38, 44],
+      casterHub: [214, 118, 38],
+      footPad: [36, 40, 46],
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. Suporte / Pedestal Estrutural sob a Base do Robo HCR-14 (R.B)
+    // -------------------------------------------------------------------------
+    if (includePedestal) {
+      const pTop = -1.5 * k;
+      const pPlateBot = -26 * k;
+      const pColBot = -H + 40 * k;
+      const pBaseBot = -H + 16 * k;
+
+      // Chapa superior de fixacao da base do HCR-14 (320 x 320 mm)
+      boxPolys(P, R.B, fwd, side, up, -160 * k, 160 * k, -160 * k, 160 * k, pPlateBot, pTop, COL.pedPlate, { gloss: 0.45 });
+      // Coluna/gabinete principal do suporte (270 x 270 mm)
+      boxPolys(P, R.B, fwd, side, up, -135 * k, 135 * k, -135 * k, 135 * k, pColBot, pPlateBot, COL.pedBody, { gloss: 0.32 });
+      // Faixa laranja sutil no topo da coluna (identidade HCR-14)
+      boxPolys(P, R.B, fwd, side, up, -138 * k, 138 * k, -138 * k, 138 * k, pPlateBot - 22 * k, pPlateBot - 6 * k, COL.pedAccent, { gloss: 0.45 });
+      // Painel frontal/traseiro do gabinete do controlador
+      boxPolys(P, R.B, fwd, side, up, 133 * k, 140 * k, -104 * k, 104 * k, pColBot + 60 * k, pPlateBot - 55 * k, COL.pedDoor, { gloss: 0.25 });
+      boxPolys(P, R.B, fwd, side, up, -140 * k, -133 * k, -104 * k, 104 * k, pColBot + 60 * k, pPlateBot - 55 * k, COL.pedDoor, { gloss: 0.25 });
+      // Flange/base inferior reforçada (420 x 420 mm)
+      boxPolys(P, R.B, fwd, side, up, -210 * k, 210 * k, -210 * k, 210 * k, pBaseBot, pColBot, COL.pedBase, { gloss: 0.35 });
+      // 4 sapatas niveladoras apoiadas no piso (z = -H)
+      for (const sx of [-175 * k, 175 * k]) {
+        for (const sy of [-175 * k, 175 * k]) {
+          const footTop = add(add(add(R.B, mul(fwd, sx)), mul(side, sy)), [0, 0, pBaseBot]);
+          const footBot = add(add(add(R.B, mul(fwd, sx)), mul(side, sy)), [0, 0, -H]);
+          cylinderPolys(P, footBot, footTop, 26 * k, 22 * k, COL.footPad, { gloss: 0.25, seg: 10 });
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Bancada de Selagem (CAD: 1580 mm x 710 mm, lado maior voltado ao robo)
+    //    Topo alinhado em z = origin[2] - 1.5*k para que o plano de deposicao fique sobre ela
+    // -------------------------------------------------------------------------
+    const topZ = -1.5 * k;
+    const topBotZ = -31.5 * k;   // Perfil 30 x 150
+    const apronBotZ = -71.5 * k; // Travessas superiores 40 x 40
+    const legBotZ = -H + 100 * k; // Base das pernas 40 x 40 (~670 mm) acima dos rodizios 4"
+    const lowRailTopZ = legBotZ + 40 * k;
+    const prof = 40 * k;
+
+    // Moldura perimetral do tampo (bordas frontal/traseira e laterais)
+    boxPolys(P, origin, fwd, side, up, -halfD, -halfD + prof, -halfW, halfW, topBotZ, topZ, COL.aluRail, { gloss: 0.55 });
+    boxPolys(P, origin, fwd, side, up, halfD - prof, halfD, -halfW, halfW, topBotZ, topZ, COL.aluRail, { gloss: 0.55 });
+    boxPolys(P, origin, fwd, side, up, -halfD + prof, halfD - prof, -halfW, -halfW + prof, topBotZ, topZ, COL.aluRail, { gloss: 0.55 });
+    boxPolys(P, origin, fwd, side, up, -halfD + prof, halfD - prof, halfW - prof, halfW, topBotZ, topZ, COL.aluRail, { gloss: 0.55 });
+
+    // 4 ripas de perfil extrudado 30x150 correndo ao longo do comprimento maior (1580 mm)
+    const innerD = (halfD - prof) * 2;
+    const slatCount = 4;
+    const groove = 6 * k;
+    const slatD = (innerD - groove * (slatCount + 1)) / slatCount;
+    // Fundo escuro dos canais T-slot sob as ripas
+    boxPolys(P, origin, fwd, side, up, -halfD + prof, halfD - prof, -halfW + prof, halfW - prof, topBotZ, topZ - 6 * k, COL.aluGroove, { gloss: 0.25 });
+    for (let i = 0; i < slatCount; i++) {
+      const x0 = -halfD + prof + groove + i * (slatD + groove);
+      const x1 = x0 + slatD;
+      boxPolys(P, origin, fwd, side, up, x0, x1, -halfW + prof, halfW - prof, topZ - 6 * k, topZ, COL.aluTop, { gloss: 0.58 });
+    }
+
+    // 4 pernas verticais de perfil 40x40
+    const legXs = [[-halfD, -halfD + prof], [halfD - prof, halfD]];
+    const legYs = [[-halfW, -halfW + prof], [halfW - prof, halfW]];
+    for (const [lx0, lx1] of legXs) {
+      for (const [ly0, ly1] of legYs) {
+        boxPolys(P, origin, fwd, side, up, lx0, lx1, ly0, ly1, legBotZ, topBotZ, COL.aluRail, { gloss: 0.52 });
+      }
+    }
+
+    // Travessas horizontais superiores e inferiores (40x40)
+    // Longarinas frontal e traseira (ao longo dos 1580 mm)
+    boxPolys(P, origin, fwd, side, up, -halfD, -halfD + prof, -halfW + prof, halfW - prof, apronBotZ, topBotZ, COL.aluRail, { gloss: 0.48 });
+    boxPolys(P, origin, fwd, side, up, halfD - prof, halfD, -halfW + prof, halfW - prof, apronBotZ, topBotZ, COL.aluRail, { gloss: 0.48 });
+    boxPolys(P, origin, fwd, side, up, -halfD, -halfD + prof, -halfW + prof, halfW - prof, legBotZ, lowRailTopZ, COL.aluRail, { gloss: 0.48 });
+    boxPolys(P, origin, fwd, side, up, halfD - prof, halfD, -halfW + prof, halfW - prof, legBotZ, lowRailTopZ, COL.aluRail, { gloss: 0.48 });
+    // Travessas curtas laterais (710 mm)
+    boxPolys(P, origin, fwd, side, up, -halfD + prof, halfD - prof, -halfW, -halfW + prof, apronBotZ, topBotZ, COL.aluRail, { gloss: 0.48 });
+    boxPolys(P, origin, fwd, side, up, -halfD + prof, halfD - prof, halfW - prof, halfW, apronBotZ, topBotZ, COL.aluRail, { gloss: 0.48 });
+    boxPolys(P, origin, fwd, side, up, -halfD + prof, halfD - prof, -halfW, -halfW + prof, legBotZ, lowRailTopZ, COL.aluRail, { gloss: 0.48 });
+    boxPolys(P, origin, fwd, side, up, -halfD + prof, halfD - prof, halfW - prof, halfW, legBotZ, lowRailTopZ, COL.aluRail, { gloss: 0.48 });
+
+    // Chapas laterais pretas nas duas extremidades curtas (como no CAD Bancada de Selagem)
+    boxPolys(P, origin, fwd, side, up, -halfD + prof, halfD - prof, -halfW + 10 * k, -halfW + 24 * k, lowRailTopZ, apronBotZ, COL.sidePanel, { gloss: 0.24 });
+    boxPolys(P, origin, fwd, side, up, -halfD + prof, halfD - prof, halfW - 24 * k, halfW - 10 * k, lowRailTopZ, apronBotZ, COL.sidePanel, { gloss: 0.24 });
+
+    // 4 rodizios giratorios 4" com trava (SW_Rodizio 4 Polegadas Com Trava) nos cantos inferiores
+    const wheelR = 42 * k;
+    const wheelCenterZ = -H + wheelR;
+    for (const cx of [-halfD + 22 * k, halfD - 22 * k]) {
+      for (const cy of [-halfW + 22 * k, halfW - 22 * k]) {
+        // Placa de montagem + garfo metalico do rodizio
+        boxPolys(P, origin, fwd, side, up, cx - 26 * k, cx + 26 * k, cy - 26 * k, cy + 26 * k, legBotZ - 14 * k, legBotZ, COL.casterSteel, { gloss: 0.55 });
+        boxPolys(P, origin, fwd, side, up, cx - 18 * k, cx + 18 * k, cy - 22 * k, cy + 22 * k, wheelCenterZ, legBotZ - 14 * k, COL.casterSteel, { gloss: 0.5 });
+        // Roda cilindrica apoiada exatamente no piso (-H)
+        const wA = add(add(add(origin, mul(fwd, cx)), mul(side, cy - 16 * k)), [0, 0, wheelCenterZ]);
+        const wB = add(add(add(origin, mul(fwd, cx)), mul(side, cy + 16 * k)), [0, 0, wheelCenterZ]);
+        cylinderPolys(P, wA, wB, wheelR, wheelR, COL.casterWheel, { capColor: COL.casterHub, gloss: 0.3, seg: 12 });
+      }
+    }
+
     return P;
   }
 
   function drawArm(q, { ghost = false, makitaOn = false, bad = false } = {}) {
-    if (!robotOn()) return;
     const b = camBasis;
-    const polys = hcr14Mesh(q, makitaOn);
+    const armPolys = robotOn() && q ? hcr14Mesh(q, makitaOn) : [];
+    const polys = ghost ? armPolys : [...cellEnvironmentMesh({ includePedestal: !state.drawing }), ...armPolys];
     const L = norm(add(add(mul(b.r, -0.45), mul(b.u, 0.75)), mul(b.f, -0.5)));
     const H = norm(add(L, mul(b.f, -1)));
     const drawn = [];
@@ -2308,6 +3106,8 @@
       const c = smp && captionFor(smp.s);
       if (c) cap.append(el("b", { text: `${c.num}. ${c.name}` }), document.createTextNode(` — ${c.what}${c.extra ? ` (${c.extra})` : ""}`));
     } else cap.textContent = "Pressione ▶ para simular";
+    updateMakitaOutputPill();
+    if (state.showJoints) renderJointsHud();
   }
   function play(toggle = true) {
     const sim = state.sim;
@@ -2376,28 +3176,73 @@
     const segs = state.compiled?.segments || [];
     let lo = [-150, -100], hi = [150, 100];
     for (const s of segs) for (const p of s.points_local) { lo = [Math.min(lo[0], p[0]), Math.min(lo[1], p[1])]; hi = [Math.max(hi[0], p[0]), Math.max(hi[1], p[1])]; }
+
+    const hasWebGLScene = !!(state.scene && meshGL && meshGL.isReady());
+    const has3DBench = true;
+    const bench = cellFrameBasis();
+    const isHorizontalBench = !!(bench && Math.abs(fr.normal()[2]) > 0.99);
+    let benchCorners3D = null;
+    if (isHorizontalBench) {
+      const m = 4 * bench.k;
+      const d = Math.max(20, bench.halfD - m);
+      const w = Math.max(20, bench.halfW - m);
+      benchCorners3D = [
+        add(add(bench.origin, mul(bench.fwd, -d)), mul(bench.side, -w)),
+        add(add(bench.origin, mul(bench.fwd, d)), mul(bench.side, -w)),
+        add(add(bench.origin, mul(bench.fwd, d)), mul(bench.side, w)),
+        add(add(bench.origin, mul(bench.fwd, -d)), mul(bench.side, w)),
+      ];
+      for (const c3 of benchCorners3D) {
+        const cl = fr.toLocal(c3);
+        lo = [Math.min(lo[0], cl[0]), Math.min(lo[1], cl[1])];
+        hi = [Math.max(hi[0], cl[0]), Math.max(hi[1], cl[1])];
+      }
+    }
+
     const span = Math.max(hi[0] - lo[0], hi[1] - lo[1]);
-    const minor = span > 700 ? 50 : span > 300 ? 20 : 10;
+    const minor = span > 900 ? 50 : span > 300 ? 20 : 10;
     const major = minor * 5;
     const pad = major;
     const x0 = Math.floor((lo[0] - pad) / major) * major, x1 = Math.ceil((hi[0] + pad) / major) * major;
     const y0 = Math.floor((lo[1] - pad) / major) * major, y1 = Math.ceil((hi[1] + pad) / major) * major;
 
-    const hasWebGLScene = !!(state.scene && meshGL && meshGL.isReady());
     if (!hasWebGLScene) {
-      // Mesa de trabalho 2D (apenas quando não há cena CAD/Visão no WebGL)
-      ctx.fillStyle = "rgba(255, 255, 255, 0.52)";
-      ctx.beginPath();
-      [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].forEach((q, i) => { const s = project(fr.toBase(q[0], q[1], 0)); if (s) (i ? ctx.lineTo(s[0], s[1]) : ctx.moveTo(s[0], s[1])); });
-      ctx.closePath(); ctx.fill();
+      const benchScreenPts = benchCorners3D ? benchCorners3D.map((p) => project(p)).filter(Boolean) : null;
+      ctx.save();
+      if (benchScreenPts && benchScreenPts.length === 4) {
+        // Preenche todo o tampo da bancada como plano de deposição ativo e recorta a grade nas bordas
+        ctx.beginPath();
+        benchScreenPts.forEach((s, i) => (i ? ctx.lineTo(s[0], s[1]) : ctx.moveTo(s[0], s[1])));
+        ctx.closePath();
+        ctx.fillStyle = "rgba(255, 255, 255, 0.26)";
+        ctx.fill();
+        ctx.clip();
+      } else {
+        ctx.fillStyle = "rgba(255, 255, 255, 0.52)";
+        ctx.beginPath();
+        [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].forEach((q, i) => { const s = project(fr.toBase(q[0], q[1], 0)); if (s) (i ? ctx.lineTo(s[0], s[1]) : ctx.moveTo(s[0], s[1])); });
+        ctx.closePath(); ctx.fill();
+      }
 
       for (let x = x0; x <= x1 + 1e-6; x += minor) {
-        ctx.strokeStyle = x % major === 0 ? "rgba(71, 85, 105, 0.18)" : "rgba(71, 85, 105, 0.065)";
+        ctx.strokeStyle = x % major === 0 ? (isHorizontalBench ? "rgba(30, 41, 59, 0.26)" : "rgba(71, 85, 105, 0.18)") : (isHorizontalBench ? "rgba(30, 41, 59, 0.09)" : "rgba(71, 85, 105, 0.065)");
         ctx.lineWidth = 1; strokePath([fr.toBase(x, y0, 0), fr.toBase(x, y1, 0)]);
       }
       for (let y = y0; y <= y1 + 1e-6; y += minor) {
-        ctx.strokeStyle = y % major === 0 ? "rgba(71, 85, 105, 0.18)" : "rgba(71, 85, 105, 0.065)";
+        ctx.strokeStyle = y % major === 0 ? (isHorizontalBench ? "rgba(30, 41, 59, 0.26)" : "rgba(71, 85, 105, 0.18)") : (isHorizontalBench ? "rgba(30, 41, 59, 0.09)" : "rgba(71, 85, 105, 0.065)");
         ctx.lineWidth = 1; strokePath([fr.toBase(x0, y, 0), fr.toBase(x1, y, 0)]);
+      }
+      ctx.restore();
+
+      if (benchScreenPts && benchScreenPts.length === 4) {
+        ctx.save();
+        ctx.beginPath();
+        benchScreenPts.forEach((s, i) => (i ? ctx.lineTo(s[0], s[1]) : ctx.moveTo(s[0], s[1])));
+        ctx.closePath();
+        ctx.strokeStyle = "rgba(2, 132, 199, 0.36)";
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+        ctx.restore();
       }
     }
 
@@ -2463,13 +3308,6 @@
       strokePath([[L.x_min_mm, L.y_min_mm, z], [L.x_max_mm, L.y_min_mm, z], [L.x_max_mm, L.y_max_mm, z], [L.x_min_mm, L.y_max_mm, z]], true);
       ctx.restore();
     }
-    if (robotOn()) return;
-    ctx.strokeStyle = "rgba(51,65,85,0.6)"; ctx.lineWidth = 1.5;
-    const ring = []; for (let a = 0; a <= 360; a += 15) ring.push([90 * Math.cos(rad(a)), 90 * Math.sin(rad(a)), 0]);
-    strokePath(ring);
-    strokePath([[0, 0, 0], [0, 0, 160]]);
-    const s = project([0, 0, 0]);
-    if (s) drawPillLabel(s[0] + 8, s[1], "Base HCR-14", { bg: "rgba(255,255,255,0.92)", border: "#cbd5e1", fg: "#334155" });
   }
 
   let renderQueued = false;
@@ -2488,25 +3326,20 @@
     const fr = frameJS();
 
     const useGL = !!(meshGL && meshGL.isReady());
+    const armState = robotOn() ? currentArmState() : null;
     if (useGL) {
-      let robotPolys = null;
+      const cellPolys = cellEnvironmentMesh({ includePedestal: !state.drawing });
+      let robotPolys = cellPolys;
       let ghostPolys = null;
-      if (robotOn()) {
-        if (simActive()) {
-          const smp = simSample(state.sim.t);
-          const sj = smp && simJoints(state.sim.t);
-          const mk = smp && smp.s && smp.s.makita_on && ["seal", "arc", "dwell"].includes(smp.s.kind);
-          if (sj) robotPolys = hcr14Mesh(sj.q, !!mk);
-        } else if (state.kin.liveQ && state.status?.live_pose) {
-          robotPolys = hcr14Mesh(state.kin.liveQ, !!state.status?.makita_on);
-        }
+      if (armState && armState.q) {
+        robotPolys = [...cellPolys, ...hcr14Mesh(armState.q, armState.makitaOn)];
       }
       meshGL.render(camBasis, {
         frameJS: fr,
         scene: state.scene,
         partState: state.scene?.partState,
         xrayAll: false,
-        showBench: !!state.scene,
+        showBench: false,
         showPedestal: false,
         robotPolys,
         ghostPolys,
@@ -2544,17 +3377,24 @@
     // Aplicação
     for (const s of segs) {
       if (!["seal", "arc", "tail"].includes(s.kind)) continue;
+      const isSel = s.object_id === sel || s.object_id === hoverObj;
       const faded = sel && s.object_id !== sel && !hoverObj;
       const color = bad.has(s.object_id) ? "#dc2626" : objColor(s.object_id);
-      ctx.globalAlpha = faded ? 0.42 : 1;
-      if (s.makita_on) { ctx.strokeStyle = "rgba(234, 88, 12, 0.34)"; ctx.lineWidth = 9; ctx.lineCap = "round"; strokePath(s.points_base); }
-      ctx.strokeStyle = color;
-      ctx.lineWidth = s.object_id === sel || s.object_id === hoverObj ? 3.5 : 2.5;
+      ctx.save();
       ctx.lineJoin = "round"; ctx.lineCap = "round";
+      if (isSel && s.kind !== "tail") {
+        ctx.globalAlpha = 0.24;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 10;
+        strokePath(s.points_base);
+      }
+      ctx.globalAlpha = faded ? 0.36 : 1;
+      if (s.makita_on) { ctx.strokeStyle = "rgba(234, 88, 12, 0.34)"; ctx.lineWidth = 9; strokePath(s.points_base); }
+      ctx.strokeStyle = color;
+      ctx.lineWidth = isSel ? 4.0 : 2.5;
       if (s.kind === "tail") ctx.setLineDash([3, 4]);
       strokePath(s.points_base);
-      ctx.setLineDash([]);
-      ctx.globalAlpha = 1;
+      ctx.restore();
     }
     drawArrows(segs);
     drawStartMarkers(segs);
@@ -2563,6 +3403,8 @@
     drawDraft(fr);
     drawLiveTcp();
     drawSimTool();
+    if (state.showJoints && armState && armState.q && !state.drawing) drawJointsOverlay(armState.q);
+    updateMakitaOutputPill();
   }
 
   function visibleCandidateSeams() {
@@ -2728,32 +3570,225 @@
 
   function drawDraft(fr) {
     if (!state.drawing) return;
-    ctx.strokeStyle = "#0284c7"; ctx.lineWidth = 2; ctx.setLineDash([4, 3]);
-    const pts = state.drawing.map((p) => fr.toBase(p[0], p[1], 0));
-    if (state.hover?.type === "draft") pts.push(fr.toBase(state.hover.p[0], state.hover.p[1], 0));
-    strokePath(pts);
-    ctx.setLineDash([]);
-    ctx.fillStyle = "#0284c7";
-    for (const p of state.drawing) { const s = project(fr.toBase(p[0], p[1], 0)); if (s) { ctx.beginPath(); ctx.arc(s[0], s[1], 4, 0, Math.PI * 2); ctx.fill(); } }
+    const strokes = state.drawStrokes || [];
+    const active = activeDrawStroke();
+    const hov = state.hover?.type === "draft" ? state.hover : null;
+    const hBase = hov ? fr.toBase(hov.p[0], hov.p[1], 0) : null;
+
+    ctx.save();
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+
+    for (const st of strokes) {
+      const ptsLocal = st.points;
+      const ptsBase = ptsLocal.map((p) => fr.toBase(p[0], p[1], 0));
+      const isCurrent = st === active && !st.finished;
+
+      if (ptsBase.length >= 2) {
+        ctx.strokeStyle = "rgba(2, 132, 199, 0.18)";
+        ctx.lineWidth = 9;
+        strokePath(ptsBase);
+        ctx.strokeStyle = "#0284c7";
+        ctx.lineWidth = 2.8;
+        strokePath(ptsBase);
+      }
+
+      if (st.closed && ptsBase.length >= 3) {
+        ctx.setLineDash(isCurrent ? [4, 4] : []);
+        ctx.strokeStyle = isCurrent ? "rgba(2, 132, 199, 0.72)" : "#0284c7";
+        ctx.lineWidth = 2.4;
+        strokePath([ptsBase[ptsBase.length - 1], ptsBase[0]]);
+        ctx.setLineDash([]);
+      }
+
+      if (isCurrent && ptsBase.length >= 1 && hBase && !st.freehand) {
+        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = hov.closeHit ? "#16a34a" : "rgba(2, 132, 199, 0.78)";
+        ctx.lineWidth = 2;
+        strokePath([ptsBase[ptsBase.length - 1], hBase]);
+        ctx.setLineDash([]);
+      }
+
+      const step = st.freehand && ptsLocal.length > 25 ? Math.ceil(ptsLocal.length / 20) : 1;
+      for (let i = 0; i < ptsBase.length; i++) {
+        if (i > 0 && i < ptsBase.length - 1 && i % step !== 0) continue;
+        const s = project(ptsBase[i]);
+        if (!s) continue;
+        const isStart = i === 0;
+        const closeReady = isCurrent && isStart && hov?.closeHit;
+        ctx.beginPath();
+        ctx.arc(s[0], s[1], closeReady ? 7.5 : isStart ? 5.5 : 3.8, 0, Math.PI * 2);
+        ctx.fillStyle = closeReady ? "#16a34a" : isStart ? "#ffffff" : "#0284c7";
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = closeReady ? "#ffffff" : "#0284c7";
+        ctx.stroke();
+      }
+    }
+
+    // Mira do ponteiro e placa de coordenadas / distância em tempo real
+    if (hBase) {
+      const sh = project(hBase);
+      if (sh) {
+        ctx.beginPath();
+        ctx.arc(sh[0], sh[1], hov.closeHit ? 8 : 5, 0, Math.PI * 2);
+        ctx.strokeStyle = hov.closeHit ? "#16a34a" : "#0284c7";
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+        let label = `${fmt(hov.p[0], 0)}, ${fmt(hov.p[1], 0)} mm`;
+        const openPts = active && !active.finished && !active.freehand ? active.points : null;
+        if (hov.closeHit) label = "Clique para fechar contorno";
+        else if (openPts && openPts.length >= 1) {
+          const prev = openPts[openPts.length - 1];
+          const segLen = Math.hypot(hov.p[0] - prev[0], hov.p[1] - prev[1]);
+          if (segLen >= 1) label += ` · ${fmt(segLen, 0)} mm`;
+        }
+        drawPillLabel(sh[0] + 12, sh[1] - 14, label, {
+          bg: hov.closeHit ? "rgba(240, 253, 244, 0.96)" : "rgba(255, 255, 255, 0.95)",
+          border: hov.closeHit ? "#86efac" : "#7dd3fc",
+          fg: hov.closeHit ? "#166534" : "#075985",
+        });
+      }
+    }
+    ctx.restore();
   }
 
   const simActive = () => state.sim.playing || (state.sim.t > 0 && state.sim.t < state.sim.total);
   const robotOn = () => state.robotVisible;
 
-  function drawRobots() {
-    if (!robotOn()) return;
+  function currentArmState() {
+    const R = visRig();
     if (simActive()) {
-      const sim = state.sim;
-      const smp = simSample(sim.t);
-      const sj = smp && simJoints(sim.t);
-      const mk = smp && smp.s && smp.s.makita_on && ["seal", "arc", "dwell"].includes(smp.s.kind);
-      if (sj) drawArm(sj.q, { makitaOn: !!mk });
-    } else if (state.kin.liveQ && state.status?.live_pose) {
-      drawArm(state.kin.liveQ, { makitaOn: !!state.status?.makita_on });
+      const smp = simSample(state.sim.t);
+      const sj = smp && simJoints(state.sim.t);
+      return { q: sj ? sj.q : R.seed, makitaOn: !!(smp && smp.s && smp.s.makita_on), source: "Simulação" };
     }
+    const realJ = Array.isArray(state.status?.live_joints) && state.status.live_joints.length === 6 && !state.status?.simulation;
+    if (realJ) {
+      return { q: state.status.live_joints.map((v) => (v * Math.PI) / 180), makitaOn: !!state.status?.makita_on, source: "Robô real" };
+    }
+    if (state.kin.liveQ) {
+      return { q: state.kin.liveQ, makitaOn: !!state.status?.makita_on, source: "IK (atual)" };
+    }
+    return { q: R.seed, makitaOn: !!state.status?.makita_on, source: "Postura padrão" };
+  }
+
+  let jointHudRows = null;
+  function ensureJointsHudRows() {
+    if (jointHudRows) return jointHudRows;
+    const host = $("joints-hud-list");
+    if (!host) return null;
+    host.replaceChildren();
+    jointHudRows = HCR14_JOINT_SPECS.map((sp) => {
+      const val = el("span", { cls: "jh-val", text: "0.0°" });
+      const fill = el("div", { cls: "jh-fill" });
+      const bar = el("div", { cls: "jh-bar" }, [fill]);
+      const row = el("div", { cls: "jh-row" }, [
+        el("div", { cls: "jh-row-top" }, [
+          el("span", { cls: "jh-name" }, [document.createTextNode(sp.id), el("span", { text: sp.name })]),
+          val,
+        ]),
+        bar,
+        el("div", { cls: "jh-meta" }, [
+          el("span", { text: `Faixa ${sp.min}° .. +${sp.max}°` }),
+          el("span", { text: `Máx ${sp.maxVel}°/s` }),
+        ]),
+      ]);
+      host.appendChild(row);
+      return { row, val, fill, sp };
+    });
+    return jointHudRows;
+  }
+
+  function renderJointsHud() {
+    const hud = $("joints-hud");
+    if (!hud) return;
+    const vis = !!(state.showJoints && !state.drawing);
+    hud.hidden = !vis;
+    if (!vis) return;
+    const rows = ensureJointsHudRows();
+    if (!rows) return;
+    const arm = currentArmState();
+    const srcEl = $("joints-hud-src");
+    if (srcEl) srcEl.textContent = arm.source;
+    rows.forEach(({ row, val, fill, sp }, idx) => {
+      const degVal = ((arm.q[idx] ?? 0) * 180) / Math.PI;
+      const absMax = Math.max(Math.abs(sp.min), Math.abs(sp.max));
+      const ratio = absMax > 0 ? Math.abs(degVal) / absMax : 0;
+      const outOfRange = degVal < sp.min || degVal > sp.max;
+      row.className = "jh-row" + (outOfRange ? " err" : ratio >= 0.85 ? " warn" : "");
+      val.textContent = `${degVal >= 0 ? "+" : ""}${degVal.toFixed(1)}°`;
+      const pct = Math.min(50, (Math.abs(degVal) / absMax) * 50);
+      if (degVal >= 0) {
+        fill.style.left = "50%";
+        fill.style.width = `${pct.toFixed(1)}%`;
+      } else {
+        fill.style.left = `${(50 - pct).toFixed(1)}%`;
+        fill.style.width = `${pct.toFixed(1)}%`;
+      }
+    });
+  }
+
+  function drawJointsOverlay(q) {
+    const R = visRig();
+    const { frames } = KIN.fk(R.model, q);
+    const k = R.S;
+    ctx.save();
+    for (let i = 0; i < 6; i++) {
+      const T = frames[i];
+      const o = i === 0
+        ? [R.B[0], R.B[1], R.B[2] + 38 * k]
+        : [T[3] + R.B[0], T[7] + R.B[1], T[11] + R.B[2]];
+      const zAx = [T[2], T[6], T[10]];
+      const pA = add(o, mul(zAx, -55 * k));
+      const pB = add(o, mul(zAx, 55 * k));
+      const sp = HCR14_JOINT_SPECS[i];
+      const degVal = ((q[i] ?? 0) * 180) / Math.PI;
+      const outOfRange = degVal < sp.min || degVal > sp.max;
+      const nearLimit = !outOfRange && Math.abs(degVal) >= 0.85 * sp.max;
+      const strokeCol = outOfRange ? "#dc2626" : nearLimit ? "#d97706" : "#0369a1";
+
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = 2.2;
+      strokePath([pA, pB]);
+
+      const sc = project(o);
+      const sb = project(pB);
+      if (sb) {
+        ctx.fillStyle = strokeCol;
+        ctx.beginPath();
+        ctx.arc(sb[0], sb[1], 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (sc) {
+        ctx.fillStyle = "#ffffff";
+        ctx.strokeStyle = strokeCol;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(sc[0], sc[1], 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        const offX = i % 2 === 0 ? 12 : -76;
+        const offY = i === 4 ? -18 : i === 5 ? 16 : -6;
+        drawPillLabel(sc[0] + offX, sc[1] + offY, `${sp.id} ${degVal.toFixed(0)}°`, {
+          bg: outOfRange ? "rgba(254, 242, 242, 0.95)" : nearLimit ? "rgba(255, 251, 235, 0.95)" : "rgba(255, 255, 255, 0.94)",
+          border: strokeCol,
+          fg: outOfRange ? "#b91c1c" : nearLimit ? "#92400e" : "#075985",
+        });
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawRobots() {
+    if (!robotOn()) { drawArm(null); return; }
+    const arm = currentArmState();
+    drawArm(arm.q, { makitaOn: arm.makitaOn });
   }
 
   function drawLiveTcp() {
+    if (state.drawing) return;
     const tr = state.tcpTrail;
     if (tr.length > 1) { ctx.strokeStyle = "rgba(2, 132, 199, 0.55)"; ctx.lineWidth = 2; strokePath(tr); }
     if (simActive() && !state.status?.motion_busy) return;
@@ -2810,6 +3845,7 @@
   }
 
   function drawSimTool() {
+    if (state.drawing) return;
     const sim = state.sim;
     if (!(sim.playing || (sim.t > 0 && sim.t < sim.total))) return;
     const smp = simSample(sim.t);
@@ -2818,14 +3854,19 @@
     trail.push(smp.p);
     ctx.strokeStyle = "rgba(15, 23, 42, 0.58)"; ctx.lineWidth = 2; ctx.setLineDash([]);
     strokePath(trail);
-    const mk = smp.s && smp.s.makita_on && ["seal", "arc", "dwell"].includes(smp.s.kind);
+    const mk = !!(smp.s && smp.s.makita_on);
     if (!robotOn()) drawNozzle(smp.p, "#0f172a", mk, null);
     const tip = project(smp.p);
     if (tip) {
       ctx.fillStyle = mk ? "#ea580c" : "#0f172a";
       ctx.strokeStyle = "#ffffff";
       ctx.lineWidth = 1.5;
-      ctx.beginPath(); ctx.arc(tip[0], tip[1], 4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.beginPath(); ctx.arc(tip[0], tip[1], mk ? 5.5 : 4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      if (mk) {
+        ctx.strokeStyle = "rgba(234, 88, 12, 0.45)";
+        ctx.lineWidth = 4;
+        ctx.beginPath(); ctx.arc(tip[0], tip[1], 10, 0, Math.PI * 2); ctx.stroke();
+      }
     }
   }
 
@@ -2910,12 +3951,71 @@
   }
 
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  const roundHalfMm = (v) => Math.round(v * 2) / 2;
+  const activeDrawStroke = () => (state.drawStrokes && state.drawStrokes.length ? state.drawStrokes[state.drawStrokes.length - 1] : null);
+  const isNearDrawStart = (sx, sy) => {
+    const st = activeDrawStroke();
+    if (!state.drawing || !st || st.finished || st.points.length < 3) return false;
+    const p0 = frameJS().toBase(st.points[0][0], st.points[0][1], 0);
+    const s0 = project(p0);
+    return !!(s0 && Math.hypot(sx - s0[0], sy - s0[1]) <= 14);
+  };
+  function rdpSimplify(pts, eps = 1.4) {
+    if (pts.length <= 2) return pts.slice();
+    const a = pts[0], b = pts[pts.length - 1];
+    const dx = b[0] - a[0], dy = b[1] - a[1], len2 = dx * dx + dy * dy;
+    let bestD = -1, idx = 0;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const p = pts[i];
+      const t = len2 > 1e-9 ? Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2)) : 0;
+      const d = Math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy));
+      if (d > bestD) { bestD = d; idx = i; }
+    }
+    if (bestD > eps) {
+      const L = rdpSimplify(pts.slice(0, idx + 1), eps);
+      const R = rdpSimplify(pts.slice(idx), eps);
+      return [...L.slice(0, -1), ...R];
+    }
+    return [a, b];
+  }
   canvas.addEventListener("pointerdown", (e) => {
     canvas.setPointerCapture(e.pointerId);
     const [x, y] = canvasXY(e);
     if (state.drawing) {
+      if (e.button === 2 || e.shiftKey) {
+        state.drag = { mode: "pan", x, y, cam: { ...state.cam } };
+        canvas.classList.add("dragging");
+        return;
+      }
+      if (e.button !== 0) return;
+      if (isNearDrawStart(x, y)) {
+        const st = activeDrawStroke();
+        st.closed = true;
+        st.finished = true;
+        updateDrawBanner();
+        requestRender();
+        return;
+      }
       const p = pickLocal(x, y, 0);
-      if (p) { const L = snapLen(e.altKey); state.drawing.push([L(p[0]), L(p[1])]); $("draw-count").textContent = String(state.drawing.length); requestRender(); }
+      if (p) {
+        const L = snapLen(e.altKey);
+        const pt = [L(p[0]), L(p[1])];
+        let st = activeDrawStroke();
+        let createdNewStroke = false;
+        if (!st || st.finished || st.freehand) {
+          st = { points: [], closed: false, freehand: false, finished: false };
+          state.drawStrokes.push(st);
+          createdNewStroke = true;
+        }
+        const hadBefore = st.points.length > 0;
+        const last = st.points[st.points.length - 1];
+        if (!last || Math.hypot(pt[0] - last[0], pt[1] - last[1]) >= 1.5) {
+          st.points.push(pt);
+          updateDrawBanner();
+        }
+        state.drag = { mode: "draw", stroke: st, createdNewStroke, startX: x, startY: y, startRaw: p, dragged: false, hadBefore };
+        requestRender();
+      }
       return;
     }
     if (e.button === 0 && !e.shiftKey) {
@@ -2978,10 +4078,38 @@
       requestRender();
       return;
     }
+    if (d?.mode === "draw" && state.drawing && d.stroke) {
+      const p = pickLocal(x, y, 0);
+      if (!p) return;
+      const st = d.stroke;
+      if (!d.dragged && Math.hypot(x - d.startX, y - d.startY) > 6) {
+        d.dragged = true;
+        st.freehand = true;
+        if (!d.hadBefore && st.points.length === 1) {
+          st.points[0] = [roundHalfMm(d.startRaw[0]), roundHalfMm(d.startRaw[1])];
+        }
+      }
+      if (d.dragged) {
+        const last = st.points[st.points.length - 1];
+        if (!last || Math.hypot(p[0] - last[0], p[1] - last[1]) >= 5) {
+          st.points.push([roundHalfMm(p[0]), roundHalfMm(p[1])]);
+          updateDrawBanner();
+        }
+        state.hover = { type: "draft", p: [roundHalfMm(p[0]), roundHalfMm(p[1])], closeHit: false };
+        requestRender();
+      }
+      return;
+    }
     if (d?.mode === "click-seg" || d?.mode === "click-cand") return;
     if (state.drawing) {
-      const p = pickLocal(x, y, 0);
-      state.hover = p ? { type: "draft", p: p.map(snapLen(e.altKey)) } : null;
+      showTip(0, 0, null);
+      const closeHit = isNearDrawStart(x, y);
+      if (closeHit) {
+        state.hover = { type: "draft", p: activeDrawStroke().points[0].slice(), closeHit: true };
+      } else {
+        const p = pickLocal(x, y, 0);
+        state.hover = p ? { type: "draft", p: p.map(snapLen(e.altKey)), closeHit: false } : null;
+      }
       requestRender();
       return;
     }
@@ -3036,6 +4164,38 @@
     const d = state.drag;
     state.drag = null;
     canvas.classList.remove("dragging");
+    if (d?.mode === "draw" && state.drawing && d.stroke) {
+      const st = d.stroke;
+      if (d.dragged) {
+        const [x, y] = canvasXY(e);
+        const p = pickLocal(x, y, 0);
+        if (p) {
+          const last = st.points[st.points.length - 1];
+          if (!last || Math.hypot(p[0] - last[0], p[1] - last[1]) >= 2.5) {
+            st.points.push([roundHalfMm(p[0]), roundHalfMm(p[1])]);
+          }
+        }
+        if (st.points.length >= 2) {
+          st.points = rdpSimplify(st.points, 1.4);
+          if (st.points.length >= 6) {
+            const p0 = st.points[0], pn = st.points[st.points.length - 1];
+            if (Math.hypot(pn[0] - p0[0], pn[1] - p0[1]) <= 16) {
+              if (Math.hypot(pn[0] - p0[0], pn[1] - p0[1]) <= 8) st.points.pop();
+              st.closed = true;
+            }
+          }
+          st.finished = true;
+        } else {
+          // Arraste mínimo descartado para não poluir com ponto isolado
+          const idx = state.drawStrokes.indexOf(st);
+          if (idx >= 0 && st.points.length < 2) state.drawStrokes.splice(idx, 1);
+        }
+      }
+      // Mantém a tela de desenho ativa até o operador clicar em Confirmar ou Cancelar
+      updateDrawBanner();
+      requestRender();
+      return;
+    }
     if (d?.mode === "click-seg") {
       const [x, y] = canvasXY(e);
       if (Math.hypot(x - d.x, y - d.y) < 5) select(d.s.object_id);
@@ -3066,7 +4226,15 @@
     c.dist = newDist;
     requestRender();
   }, { passive: false });
-  canvas.addEventListener("dblclick", () => { if (state.drawing) finishDrawing(); });
+  canvas.addEventListener("dblclick", () => {
+    if (!state.drawing) return;
+    const st = activeDrawStroke();
+    if (st && st.points.length >= 2) {
+      st.finished = true;
+      updateDrawBanner();
+      requestRender();
+    }
+  });
 
   /** Atualiza inputs do inspetor direito durante arraste no 3D (sem reconstruir o DOM). */
   function refreshEditorValues(o) {
@@ -3091,28 +4259,124 @@
   }
 
   // desenho livre
+  function totalDrawPoints() {
+    let n = 0;
+    for (const s of state.drawStrokes || []) n += s.points.length;
+    return n;
+  }
+  function validDrawStrokes() {
+    return (state.drawStrokes || []).filter((s) => s.points.length >= 2);
+  }
+  function updateDrawBanner() {
+    const strokes = state.drawStrokes || [];
+    const totalPts = totalDrawPoints();
+    const validCnt = validDrawStrokes().length;
+    const last = activeDrawStroke();
+    $("draw-count").textContent = String(totalPts);
+    if ($("draw-undo")) $("draw-undo").disabled = totalPts === 0;
+    if ($("draw-clear")) $("draw-clear").disabled = strokes.length === 0 && totalPts === 0;
+    if ($("draw-close")) {
+      const canClose = !!(last && last.points.length >= 3);
+      $("draw-close").disabled = !canClose;
+      $("draw-close").classList.toggle("active", !!(last && last.closed));
+      $("draw-close").setAttribute("aria-pressed", String(!!(last && last.closed)));
+    }
+    if ($("draw-finish")) $("draw-finish").disabled = validCnt === 0;
+  }
+  function undoDrawPoint() {
+    const strokes = state.drawStrokes;
+    if (!state.drawing || !strokes || !strokes.length) return;
+    const last = strokes[strokes.length - 1];
+    if (last.freehand || last.points.length <= 1) {
+      strokes.pop();
+    } else {
+      last.points.pop();
+      if (last.points.length < 3) last.closed = false;
+      last.finished = false;
+    }
+    updateDrawBanner();
+    requestRender();
+  }
+  function clearDrawStrokes() {
+    if (!state.drawing) return;
+    state.drawStrokes = [];
+    if (state.hover?.type === "draft") state.hover.closeHit = false;
+    updateDrawBanner();
+    requestRender();
+  }
   function startDrawing() {
-    state.drawing = [];
+    if (state.drawing) return;
+    state.sim.playing = false;
+    updateTimelineUI();
+    state.drawRestore = { view: state.view, robotVisible: state.robotVisible };
+    state.drawing = true;
+    state.drawStrokes = [];
+    state.selectedId = null;
+    state.hover = null;
+    showTip(0, 0, null);
+    renderSequence();
+    renderInspector();
+    state.robotVisible = false;
+    syncRobotButton();
+    renderJointsHud();
     $("draw-banner").hidden = false;
-    $("draw-count").textContent = "0";
     $("v-draw").classList.add("active");
     $("v-draw").setAttribute("aria-pressed", "true");
     canvas.classList.add("drawing");
-    if (state.view === "3d") setView("top");
+    updateDrawBanner();
+    setView("top");
+    // Orienta a bancada horizontalmente e centralizada com folga sob a barra de desenho
+    const { side } = cellFrameBasis();
+    const benchYaw = (Math.atan2(side[0], -side[1]) * 180) / Math.PI;
+    state.cam.yaw = benchYaw;
+    state.cam.pitch = 89.5;
+    fitView(true);
   }
   function finishDrawing() {
-    const pts = state.drawing || [];
-    stopDrawing();
-    if (pts.length >= 2) addObject("polyline_spline", { type: "polyline_spline", name: "Caminho livre", points: pts, smooth: true, closed: false });
-    else if (pts.length) toast("Marque pelo menos 2 pontos.", true);
+    const strokes = validDrawStrokes().map((s) => ({
+      points: s.points.slice(),
+      closed: !!s.closed,
+      smooth: !!(s.freehand || s.points.length >= 3),
+    }));
+    stopDrawing({ restore: false });
+    if (strokes.length) {
+      for (const s of strokes) {
+        addObject("polyline_spline", {
+          type: "polyline_spline",
+          name: "Caminho livre",
+          points: s.points,
+          smooth: s.smooth,
+          closed: s.closed,
+        });
+      }
+    } else {
+      toast("Desenhe no plano (arraste ou marque 2+ pontos) antes de confirmar.", true);
+    }
+    state.robotVisible = true;
+    syncRobotButton();
+    setView("3d");
+    updateTimelineUI();
+    renderJointsHud();
   }
-  function stopDrawing() {
+  function stopDrawing({ restore = true } = {}) {
     state.drawing = null;
+    state.drawStrokes = [];
+    state.drawRestore = null;
+    if (state.drag?.mode === "draw") state.drag = null;
+    if (state.hover?.type === "draft") state.hover = null;
     $("draw-banner").hidden = true;
     $("v-draw").classList.remove("active");
     $("v-draw").setAttribute("aria-pressed", "false");
     canvas.classList.remove("drawing");
-    requestRender();
+    if (restore) {
+      state.robotVisible = true;
+      syncRobotButton();
+      setView("3d");
+      updateTimelineUI();
+      renderJointsHud();
+    } else {
+      requestRender();
+    }
   }
 
   // =====================================================================================
@@ -3314,6 +4578,34 @@
   let lastJobState = null;
   let pollSeq = 0;
 
+  function updateEthLinkPill(st) {
+    const pill = $("eth-link-pill");
+    if (!pill) return;
+    // Bolinha verde SOMENTE quando conectado ao robô físico; se offline ou apenas em simulação, permanece vermelha.
+    const physicalConnected = !!(st && st.connected && !st.simulation);
+    pill.className = `eth-pill ${physicalConnected ? "connected" : "disconnected"}`;
+
+    if (!st) {
+      pill.title = "Ethernet Modbus TCP/IP: ponte offline (sem conexão com o robô físico)";
+      pill.setAttribute("aria-label", "Conexão Ethernet Modbus TCP/IP desconectada");
+      return;
+    }
+    const cs = st.command_server || {};
+    const reqCount = Number(cs.request_count || 0);
+    const peerTxt = cs.last_peer || st.robot_endpoint || "192.168.1.104:502";
+    if (physicalConnected) {
+      const pollingTxt = cs.robot_polling_active ? "TX/RX ativo" : "aguardando Play no Rodi";
+      pill.title = `Ethernet Modbus TCP/IP: conectado ao robô físico (${peerTxt}) · ${pollingTxt} · ${reqCount} frames`;
+      pill.setAttribute("aria-label", `Conexão Ethernet Modbus TCP/IP ativa com o robô físico (${peerTxt})`);
+    } else if (st.simulation) {
+      pill.title = "Ethernet Modbus TCP/IP: desconectada do robô físico (somente simulação ativa)";
+      pill.setAttribute("aria-label", "Conexão Ethernet Modbus TCP/IP desconectada do robô físico (modo simulação)");
+    } else {
+      pill.title = `Ethernet Modbus TCP/IP: sem conexão com o robô físico (${st.robot_endpoint || "192.168.1.104:502"})`;
+      pill.setAttribute("aria-label", "Conexão Ethernet Modbus TCP/IP desconectada do robô físico");
+    }
+  }
+
   async function pollStatus() {
     if (!$("auth-modal").hidden) return; // pausa polling enquanto operador digita token
     const myPoll = ++pollSeq;
@@ -3331,6 +4623,9 @@
       $("robot-pill-text").textContent = "Ponte offline";
       pill.title = "Sem resposta da ponte local.";
       updateFlow();
+      updateMakitaOutputPill();
+      updateEthLinkPill(null);
+      if (state.showJoints) renderJointsHud();
       refreshCardSummaries();
       return;
     }
@@ -3417,6 +4712,10 @@
     lastJobState = job ? job.state : null;
     if (runId !== state.runningObjId) { state.runningObjId = runId; refreshCardSummaries(); }
     updateFlow();
+    updateMakitaOutputPill();
+    updateEthLinkPill(st);
+    recordTelemetrySample(st);
+    if (state.showJoints) renderJointsHud();
     if (!state.sim.playing && (armChanged || visKey(st) !== prevVisKey)) requestRender();
   }
 
@@ -3457,10 +4756,15 @@
     }
     if (e.key === "Enter" && !$("modal").hidden && !$("modal-ok").disabled && !$("modal-ok").hidden && document.activeElement?.tagName !== "BUTTON") { closeModal(true); return; }
     const mod = e.ctrlKey || e.metaKey;
+    if (state.drawing && ((mod && e.key.toLowerCase() === "z") || e.key === "Backspace") && !isTyping()) {
+      e.preventDefault();
+      undoDrawPoint();
+      return;
+    }
     if (mod && e.key.toLowerCase() === "z" && !isTyping()) { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
     if (mod && e.key.toLowerCase() === "y" && !isTyping()) { e.preventDefault(); redo(); return; }
     if (isTyping()) return;
-    if (e.key === "Enter" && state.drawing) { finishDrawing(); return; }
+    if (e.key === "Enter" && state.drawing) { e.preventDefault(); finishDrawing(); return; }
     if (mod && e.key.toLowerCase() === "d" && state.selectedId) { e.preventDefault(); duplicate(state.selectedId); return; }
     // Delete remove selecionada apenas quando foco não está em botão/controle interativo (Backspace não deleta)
     if (e.key === "Delete" && state.selectedId && !isInteractiveFocused()) { e.preventDefault(); removeObj(state.selectedId); return; }
@@ -3474,7 +4778,7 @@
   $("btn-redo").addEventListener("click", redo);
   $("btn-open").addEventListener("click", openRecipeDialog);
   $("btn-save").addEventListener("click", saveRecipeDialog);
-  $("recipe-name").addEventListener("input", () => { state.recipe.name = $("recipe-name").value.slice(0, 64); changed(); });
+  if ($("recipe-name")) $("recipe-name").addEventListener("input", () => { state.recipe.name = $("recipe-name").value.slice(0, 64); changed(); });
   $("btn-settings").addEventListener("click", () => setSettingsOpen($("settings").hidden));
   $("settings-close").addEventListener("click", () => setSettingsOpen(false));
   $("btn-estop").addEventListener("click", estop);
@@ -3493,7 +4797,92 @@
     changed({ rerender: true, immediate: true });
     renderCamPanel();
   });
-  $("makita-master").addEventListener("change", () => { state.recipe.process.use_makita = $("makita-master").checked; changed({ rerender: true }); });
+  $("makita-master").addEventListener("change", () => {
+    const on = $("makita-master").checked;
+    state.recipe.process.use_makita = on;
+    // Garante aplicação uniforme da caixa de seleção a todas as trajetórias do programa
+    for (const o of state.recipe.objects) {
+      if (isGeo(o)) delete o.use_makita;
+    }
+    syncDepositionControls();
+    updateMakitaOutputPill();
+    changed({ rerender: true, immediate: true });
+  });
+  $("makita-wait-select").addEventListener("change", () => {
+    const val = $("makita-wait-select").value;
+    if (val === "custom") {
+      state.waitCustomOpen = true;
+      state.waitUsingCustom = true;
+      syncDepositionControls();
+      const custIn = $("makita-wait-custom");
+      custIn.value = String(state.recipe.process.pre_press_s ?? 0.25);
+      custIn.focus();
+      custIn.select();
+      return;
+    }
+    const n = parseFloat(val);
+    if (Number.isFinite(n) && n >= 0) {
+      state.waitCustomOpen = false;
+      state.waitUsingCustom = false;
+      state.recipe.process.pre_press_s = n;
+      if ($("p-prepress") && document.activeElement !== $("p-prepress")) $("p-prepress").value = String(n);
+      syncDepositionControls();
+      changed({ immediate: true });
+    }
+  });
+  const openCustomWaitEditor = () => {
+    state.waitCustomOpen = true;
+    state.waitUsingCustom = true;
+    syncDepositionControls();
+    const custIn = $("makita-wait-custom");
+    custIn.value = String(state.recipe.process.pre_press_s ?? 0.25);
+    custIn.focus();
+    custIn.select();
+  };
+  const commitCustomWait = () => {
+    const custIn = $("makita-wait-custom");
+    const raw = (custIn.value || "").trim().replace(",", ".");
+    const n = parseFloat(raw);
+    if (!raw || !Number.isFinite(n) || n < 0 || n > 1000) {
+      toast("Informe um Wait válido entre 0 e 1000 s.", true);
+      custIn.focus();
+      return;
+    }
+    const rounded = Math.round(n * 1000) / 1000;
+    state.recipe.process.pre_press_s = rounded;
+    state.waitUsingCustom = true;
+    state.waitCustomOpen = false;
+    if ($("p-prepress") && document.activeElement !== $("p-prepress")) $("p-prepress").value = String(rounded);
+    syncDepositionControls();
+    changed({ immediate: true });
+    $("makita-wait-select").focus();
+  };
+  $("makita-wait-custom").addEventListener("input", () => {
+    const raw = ($("makita-wait-custom").value || "").trim().replace(",", ".");
+    const n = parseFloat(raw);
+    if (raw !== "" && Number.isFinite(n) && n >= 0 && n <= 1000) {
+      const rounded = Math.round(n * 1000) / 1000;
+      state.recipe.process.pre_press_s = rounded;
+      state.waitUsingCustom = true;
+      const opt = $("makita-wait-custom-opt");
+      if (opt) opt.textContent = `${fmtWait(rounded)} s (Outro)`;
+      if ($("p-prepress") && document.activeElement !== $("p-prepress")) $("p-prepress").value = String(rounded);
+      changed();
+    }
+  });
+  $("makita-wait-custom").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      commitCustomWait();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      state.waitCustomOpen = false;
+      syncDepositionControls();
+      $("makita-wait-select").focus();
+    }
+  });
+  if ($("makita-wait-apply")) $("makita-wait-apply").addEventListener("click", commitCustomWait);
+  if ($("makita-wait-edit")) $("makita-wait-edit").addEventListener("click", openCustomWaitEditor);
 
   // =====================================================================================
   // Painel CAM (Montagens CAD + Visão + Juntas Candidatas)
@@ -3524,6 +4913,7 @@
   function syncCamToolButtons() {
     const bs = $("v-seams");
     if (bs) {
+      bs.hidden = !state.scene;
       bs.classList.toggle("active", state.showCandidates);
       bs.setAttribute("aria-pressed", String(state.showCandidates));
     }
@@ -4139,8 +5529,282 @@
   // Painéis laterais: recolher / abrir e abas do inspetor
   $("left-collapse").addEventListener("click", () => setLeftCollapsed(true));
   $("left-reopen").addEventListener("click", () => setLeftCollapsed(false));
+  function recordTelemetrySample(st) {
+    if (!st || !state.telemetryRecording) return;
+    const hasTemps = Array.isArray(st.joint_temps_c) && st.joint_temps_c.length === 6;
+    const hasCurr = Array.isArray(st.joint_currents_a) && st.joint_currents_a.length === 6;
+    if (!hasTemps && !hasCurr) return;
+    const now = performance.now();
+    if (state.telemetryT0 === null) state.telemetryT0 = now;
+    const tSec = +((now - state.telemetryT0) / 1000).toFixed(2);
+    state.telemetryLog.push({
+      tsIso: new Date().toISOString(),
+      tSec,
+      source: st.simulation ? "Simulador" : (st.connected ? "HCR-14" : "Offline"),
+      temps: hasTemps ? st.joint_temps_c.slice(0, 6) : null,
+      currents: hasCurr ? st.joint_currents_a.slice(0, 6) : null,
+      joints: Array.isArray(st.live_joints) && st.live_joints.length === 6 ? st.live_joints.slice(0, 6) : null,
+    });
+    if (state.telemetryLog.length > 2000) state.telemetryLog.shift();
+    const badge = $("tab-telemetry-count");
+    if (badge) {
+      badge.textContent = String(state.telemetryLog.length);
+      badge.hidden = state.telemetryLog.length === 0;
+    }
+    if (state.inspectorTab === "telemetry") renderTelemetryPanel();
+  }
+
+  function renderTelemetryChart() {
+    const cv = $("tm-chart");
+    if (!cv) return;
+    const dpr = window.devicePixelRatio || 1;
+    const W = cv.clientWidth || 260;
+    const H = cv.clientHeight || 132;
+    if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+      cv.width = Math.round(W * dpr);
+      cv.height = Math.round(H * dpr);
+    }
+    const c = cv.getContext("2d");
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.clearRect(0, 0, W, H);
+
+    const metric = state.telemetryMetric === "curr" ? "curr" : "temp";
+    const samples = state.telemetryLog.filter((s) => (metric === "curr" ? s.currents : s.temps));
+    if (!samples.length) {
+      c.fillStyle = "#64748b";
+      c.font = "500 11px Segoe UI, sans-serif";
+      c.textAlign = "center";
+      c.textBaseline = "middle";
+      const msg = metric === "curr"
+        ? "Corrente não mapeada no Rodi (configure abaixo no robô real)"
+        : "Aguardando amostras de temperatura...";
+      c.fillText(msg, W / 2, H / 2, W - 20);
+      return;
+    }
+
+    const padL = 32, padR = 8, padT = 10, padB = 18;
+    const pw = Math.max(20, W - padL - padR);
+    const ph = Math.max(20, H - padT - padB);
+    const tMin = samples[0].tSec;
+    const tMax = Math.max(tMin + 1, samples[samples.length - 1].tSec);
+    let yMin = Infinity, yMax = -Infinity;
+    for (const s of samples) {
+      const arr = metric === "curr" ? s.currents : s.temps;
+      for (let i = 0; i < 6; i++) {
+        const v = Number(arr[i]);
+        if (Number.isFinite(v)) { yMin = Math.min(yMin, v); yMax = Math.max(yMax, v); }
+      }
+    }
+    if (!Number.isFinite(yMin)) { yMin = 0; yMax = 1; }
+    if (Math.abs(yMax - yMin) < 1e-6) { yMin -= 1; yMax += 1; }
+    const padY = (yMax - yMin) * 0.12;
+    yMin -= padY; yMax += padY;
+
+    c.strokeStyle = "#e2e8f0";
+    c.lineWidth = 1;
+    c.fillStyle = "#64748b";
+    c.font = "600 9.5px Cascadia Mono, Consolas, monospace";
+    c.textAlign = "right";
+    c.textBaseline = "middle";
+    for (let k = 0; k <= 3; k++) {
+      const frac = k / 3;
+      const y = padT + ph * (1 - frac);
+      const val = yMin + (yMax - yMin) * frac;
+      c.beginPath(); c.moveTo(padL, y); c.lineTo(W - padR, y); c.stroke();
+      c.fillText(metric === "curr" ? val.toFixed(2) : val.toFixed(0), padL - 4, y);
+    }
+
+    c.textAlign = "center";
+    c.textBaseline = "top";
+    c.fillText(`${tMin.toFixed(0)}s`, padL, H - padB + 4);
+    c.fillText(`${tMax.toFixed(0)}s`, W - padR - 10, H - padB + 4);
+
+    for (let j = 0; j < 6; j++) {
+      c.strokeStyle = PALETTE[j % PALETTE.length];
+      c.lineWidth = 1.6;
+      c.beginPath();
+      samples.forEach((s, idx) => {
+        const arr = metric === "curr" ? s.currents : s.temps;
+        const x = padL + ((s.tSec - tMin) / (tMax - tMin)) * pw;
+        const y = padT + (1 - (arr[j] - yMin) / (yMax - yMin)) * ph;
+        if (idx === 0) c.moveTo(x, y);
+        else c.lineTo(x, y);
+      });
+      c.stroke();
+    }
+  }
+
+  function renderTelemetryPanel() {
+    if (!$("telemetry-panel")) return;
+    const st = state.status;
+    const latest = state.telemetryLog[state.telemetryLog.length - 1] || null;
+    const temps = st?.joint_temps_c || latest?.temps || null;
+    const currs = st?.joint_currents_a || latest?.currents || null;
+
+    const srcEl = $("tm-source-lbl");
+    if (srcEl) {
+      const modeTxt = !st ? "Ponte offline" : st.simulation ? "Simulador (virtual)" : st.connected ? "HCR-14 conectado" : "Aguardando robô";
+      srcEl.textContent = `${modeTxt} · ${state.telemetryLog.length} amostras`;
+    }
+
+    const banner = $("tm-info-banner");
+    if (banner) {
+      if (st?.current_regs_start && currs) {
+        banner.className = "tm-info-banner";
+        banner.textContent = `Temperatura (regs 330..335) e Corrente (regs ${st.current_regs_start}..${st.current_regs_start + 5}) ativas.`;
+      } else {
+        banner.className = "tm-info-banner warn";
+        banner.textContent = "Temperaturas lidas ao vivo (regs 330..335). Correntes por junta ainda não têm registrador fixo no Rodi v3.003 — mapeie ou faça varredura abaixo no robô real.";
+      }
+    }
+
+    const grid = $("tm-live-grid");
+    if (grid) {
+      grid.replaceChildren(...HCR14_JOINT_SPECS.map((sp, i) => {
+        const tVal = Array.isArray(temps) && Number.isFinite(+temps[i]) ? `${Math.round(+temps[i])} °C` : "—";
+        const cVal = Array.isArray(currs) && Number.isFinite(+currs[i]) ? `${(+currs[i]).toFixed(2)} A` : "—";
+        const dot = el("span", { cls: "tm-jdot" });
+        dot.style.background = PALETTE[i % PALETTE.length];
+        const tHot = Array.isArray(temps) && +temps[i] >= 60;
+        return el("div", { cls: "tm-jcard" }, [
+          el("div", { cls: "tm-jtop" }, [
+            el("span", { cls: "tm-jbadge" }, [dot, document.createTextNode(`${sp.id} ${sp.name}`)]),
+          ]),
+          el("div", { cls: "tm-jmetrics" }, [
+            el("span", { cls: `tm-jtemp${tHot ? " hot" : ""}`, text: tVal }),
+            el("span", { cls: `tm-jcurr${cVal === "—" ? " na" : ""}`, text: cVal }),
+          ]),
+        ]);
+      }));
+    }
+
+    const leg = $("tm-legend");
+    if (leg && !leg.childNodes.length) {
+      leg.replaceChildren(...HCR14_JOINT_SPECS.map((sp, i) => {
+        const dot = el("i");
+        dot.style.background = PALETTE[i % PALETTE.length];
+        return el("span", {}, [dot, document.createTextNode(sp.id)]);
+      }));
+    }
+
+    if (st) {
+      if ($("tm-curr-addr") && document.activeElement !== $("tm-curr-addr")) {
+        $("tm-curr-addr").value = st.current_regs_start ? String(st.current_regs_start) : "0";
+      }
+      if ($("tm-curr-scale") && document.activeElement !== $("tm-curr-scale") && st.current_scale_a) {
+        $("tm-curr-scale").value = String(st.current_scale_a);
+      }
+    }
+
+    renderTelemetryChart();
+
+    const tbody = $("tm-body");
+    if (tbody) {
+      const recent = state.telemetryLog.slice(-60).reverse();
+      if (!recent.length) {
+        tbody.replaceChildren(el("tr", {}, [el("td", { text: "Nenhuma amostra gravada ainda.", attrs: { colspan: "3" } })]));
+      } else {
+        tbody.replaceChildren(...recent.map((s) => el("tr", {}, [
+          el("td", { text: s.tSec.toFixed(1) }),
+          el("td", { text: s.temps ? s.temps.map((v) => Math.round(v)).join(" / ") : "—" }),
+          el("td", { text: s.currents ? s.currents.map((v) => (+v).toFixed(2)).join(" / ") : "—" }),
+        ])));
+      }
+    }
+  }
+
+  function exportTelemetryCsv() {
+    if (!state.telemetryLog.length) {
+      toast("Nenhuma amostra gravada para exportar.", true);
+      return;
+    }
+    const header = [
+      "timestamp_iso", "elapsed_s", "source",
+      "t1_c", "t2_c", "t3_c", "t4_c", "t5_c", "t6_c",
+      "i1_a", "i2_a", "i3_a", "i4_a", "i5_a", "i6_a",
+      "j1_deg", "j2_deg", "j3_deg", "j4_deg", "j5_deg", "j6_deg",
+    ].join(",");
+    const rows = [header];
+    const pad6 = (arr) => (Array.isArray(arr) && arr.length === 6 ? arr : ["", "", "", "", "", ""]);
+    for (const s of state.telemetryLog) {
+      rows.push([
+        s.tsIso, s.tSec.toFixed(2), s.source,
+        ...pad6(s.temps), ...pad6(s.currents), ...pad6(s.joints),
+      ].join(","));
+    }
+    const blob = new Blob([rows.join("\n")], { type: "text/csv;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `inspecao_juntas_hcr14_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  }
+
   $("tab-props").addEventListener("click", () => setInspectorTab("props"));
   $("tab-points").addEventListener("click", () => setInspectorTab("points"));
+  if ($("tab-telemetry")) $("tab-telemetry").addEventListener("click", () => setInspectorTab("telemetry"));
+  if ($("tm-record-btn")) {
+    $("tm-record-btn").addEventListener("click", () => {
+      state.telemetryRecording = !state.telemetryRecording;
+      const b = $("tm-record-btn");
+      b.classList.toggle("active", state.telemetryRecording);
+      b.setAttribute("aria-pressed", String(state.telemetryRecording));
+      b.textContent = state.telemetryRecording ? "● Gravando" : "Pausado";
+    });
+  }
+  if ($("tm-clear-btn")) {
+    $("tm-clear-btn").addEventListener("click", () => {
+      state.telemetryLog = [];
+      state.telemetryT0 = null;
+      const badge = $("tab-telemetry-count");
+      if (badge) { badge.textContent = "0"; badge.hidden = true; }
+      renderTelemetryPanel();
+    });
+  }
+  if ($("tm-csv-btn")) $("tm-csv-btn").addEventListener("click", exportTelemetryCsv);
+  if ($("tm-metric-seg")) {
+    $("tm-metric-seg").querySelectorAll("button").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.telemetryMetric = b.dataset.metric === "curr" ? "curr" : "temp";
+        $("tm-metric-seg").querySelectorAll("button").forEach((x) => {
+          const on = x.dataset.metric === state.telemetryMetric;
+          x.classList.toggle("active", on);
+          x.setAttribute("aria-pressed", String(on));
+        });
+        renderTelemetryChart();
+      });
+    });
+  }
+  if ($("tm-curr-apply")) {
+    $("tm-curr-apply").addEventListener("click", async () => {
+      const addr = parseInt($("tm-curr-addr").value || "0", 10);
+      const scale = parseFloat($("tm-curr-scale").value || "0.01");
+      try {
+        await api("POST", "/config", { current_regs_start: addr > 0 ? addr : 0, current_scale_a: scale });
+        toast(addr > 0 ? `Correntes configuradas em regs ${addr}..${addr + 5}.` : "Leitura de correntes desativada.");
+        await pollStatus();
+        renderTelemetryPanel();
+      } catch (err) { toast(err.message, true); }
+    });
+  }
+  if ($("tm-scan-btn")) {
+    $("tm-scan-btn").addEventListener("click", async () => {
+      const out = $("tm-scan-out");
+      if (out) { out.hidden = false; out.textContent = "Varrendo registradores Modbus..."; }
+      try {
+        const res = await api("POST", "/telemetry/scan-currents", {});
+        const lines = (res.blocks || []).map((b) =>
+          b.error
+            ? `[${b.start_addr}] ERRO: ${b.error}`
+            : `[${b.start_addr}..${b.start_addr + b.count - 1}] ${b.active ? "ATIVO" : "zeros"} -> [${b.int16.join(", ")}]`
+        );
+        if (res.simulation) lines.unshift("Modo --sim: registradores candidatos zerados; execute no robô real para descobrir o endereço.");
+        if (out) out.textContent = lines.join("\n");
+      } catch (err) {
+        if (out) out.textContent = `Erro: ${err.message}`;
+      }
+    });
+  }
   $("inspector-collapse").addEventListener("click", () => setInspectorCollapsed(true));
   $("inspector-reopen").addEventListener("click", () => setInspectorCollapsed(false));
 
@@ -4162,6 +5826,43 @@
     b.setAttribute("aria-pressed", String(robotOn()));
   }
   syncRobotButton();
+  function syncJointsButton() {
+    const b = $("v-joints");
+    if (!b) return;
+    b.classList.toggle("active", !!state.showJoints);
+    b.setAttribute("aria-pressed", String(!!state.showJoints));
+  }
+  if ($("v-joints")) {
+    $("v-joints").addEventListener("click", () => {
+      state.showJoints = !state.showJoints;
+      if (state.showJoints && !state.robotVisible) {
+        state.robotVisible = true;
+        syncRobotButton();
+      }
+      syncJointsButton();
+      renderJointsHud();
+      requestRender();
+    });
+  }
+  if ($("joints-hud-close")) {
+    $("joints-hud-close").addEventListener("click", () => {
+      state.showJoints = false;
+      syncJointsButton();
+      renderJointsHud();
+      requestRender();
+    });
+  }
+  syncJointsButton();
+  const hintWrap = document.querySelector(".hint-wrap");
+  if ($("hint-trigger") && hintWrap) {
+    $("hint-trigger").addEventListener("click", (e) => {
+      e.stopPropagation();
+      hintWrap.classList.toggle("open");
+    });
+    document.addEventListener("click", (e) => {
+      if (!hintWrap.contains(e.target)) hintWrap.classList.remove("open");
+    });
+  }
   function syncAxesButton() {
     const b = $("v-axes");
     if (!b) return;
@@ -4192,9 +5893,23 @@
     renderPointsPanel();
     requestRender();
   });
-  $("v-draw").addEventListener("click", () => (state.drawing ? finishDrawing() : startDrawing()));
+  $("v-draw").addEventListener("click", () => {
+    if (!state.drawing) startDrawing();
+    else if (validDrawStrokes().length) finishDrawing();
+    else stopDrawing();
+  });
+  if ($("draw-undo")) $("draw-undo").addEventListener("click", undoDrawPoint);
+  if ($("draw-close")) $("draw-close").addEventListener("click", () => {
+    const st = activeDrawStroke();
+    if (!state.drawing || !st || st.points.length < 3) return;
+    st.closed = !st.closed;
+    if (st.closed) st.finished = true;
+    updateDrawBanner();
+    requestRender();
+  });
+  if ($("draw-clear")) $("draw-clear").addEventListener("click", clearDrawStrokes);
   $("draw-finish").addEventListener("click", finishDrawing);
-  $("draw-cancel").addEventListener("click", stopDrawing);
+  $("draw-cancel").addEventListener("click", () => stopDrawing());
   $("pp-csv").addEventListener("click", exportCsv);
 
   $("tl-play").addEventListener("click", () => play());
@@ -4268,6 +5983,8 @@
     syncAllFromState();
     buildPalette();
     syncCamToolButtons();
+    syncJointsButton();
+    renderJointsHud();
     applyLayout({ save: false, syncCanvas: true });
     if (curScene) {
       applySceneResponse(curScene, { resetPreviousSeams: false });
@@ -4275,7 +5992,7 @@
     } else {
       renderCamPanel();
     }
-    await Promise.all([pollStatus(), compileNow(), loadCadDemoList()]);
+    await Promise.all([pollStatus(), compileNow(), loadCadDemoList(), loadSavedPlanes()]);
     fitView();
   }
 

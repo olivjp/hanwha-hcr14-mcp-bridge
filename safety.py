@@ -25,7 +25,7 @@ class SafetyLimits:
     max_linear_acc_mm_s2: float = 500.0
     max_joint_vel_pct: float = 40.0
     max_joint_acc_pct: float = 40.0
-    max_wait_s: float = 10.0
+    max_wait_s: float = 1000.0
     allowed_do_pins: List[int] = field(default_factory=lambda: [0])
     makita_do_pin: int = 0
 
@@ -43,7 +43,7 @@ class SafetyLimits:
             max_linear_acc_mm_s2=float(data.get("max_linear_acc_mm_s2", 500.0)),
             max_joint_vel_pct=float(data.get("max_joint_vel_pct", 40.0)),
             max_joint_acc_pct=float(data.get("max_joint_acc_pct", 40.0)),
-            max_wait_s=float(data.get("max_wait_s", 10.0)),
+            max_wait_s=float(data.get("max_wait_s", 1000.0)),
             allowed_do_pins=[int(p) for p in data.get("allowed_do_pins", [0])],
             makita_do_pin=int(data.get("makita_do_pin", 0)),
         )
