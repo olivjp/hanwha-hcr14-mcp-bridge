@@ -17,6 +17,26 @@
 
     <span class="sep-v brand-sep" aria-hidden="true"></span>
 
+    <!-- MODO DE TRABALHO: define de onde vem a trajetória e quais ferramentas aparecem -->
+    <div id="mode-seg" class="mode-seg" role="tablist" aria-label="Modo de trabalho">
+      <button type="button" role="tab" data-mode="manual" class="mode-btn" aria-selected="false" title="Manual: formas, trajetórias prontas e desenho livre na mesa">
+        <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M4 16l1-4 8.5-8.5a1.6 1.6 0 0 1 2.3 0l.7.7a1.6 1.6 0 0 1 0 2.3L8 15z M12 5l3 3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/></svg>
+        <span>Manual</span>
+      </button>
+      <button type="button" role="tab" data-mode="cad" class="mode-btn" aria-selected="false" title="CAD: importa a montagem (.obj/.stl) e detecta as juntas entre peças">
+        <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M10 2.5l6.5 3.6v7.8L10 17.5l-6.5-3.6V6.1z M3.8 6.2L10 9.8l6.2-3.6 M10 9.8v7.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+        <span>CAD</span>
+      </button>
+      <button type="button" role="tab" data-mode="vision" class="mode-btn" aria-selected="false" title="Câmera: foto da bancada com ArUco; detecta as fendas em 2D e ancora em (0,0,0)">
+        <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M3 6.5a1.5 1.5 0 0 1 1.5-1.5h2l1.2-1.8h4.6L13.5 5h2A1.5 1.5 0 0 1 17 6.5v8a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><circle cx="10" cy="10.3" r="3" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+        <span>Câmera</span>
+      </button>
+      <button type="button" role="tab" data-mode="profilometer" class="mode-btn" aria-selected="false" title="Perfilômetro: nuvem 3D do laser; detecta fendas por profundidade real">
+        <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M10 2.5v4.5 M10 7L4 13 M10 7l6 6 M2.5 14.5c1.5 0 1.5-1.5 3-1.5s1.5 1.5 3 1.5 1.5-2.5 3-2.5 1.5 2.5 3 2.5 1.5-1.5 3-1.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>Perfilômetro</span>
+      </button>
+    </div>
+
     <div class="recipe-box">
       <div class="tb-group" role="group" aria-label="Arquivo da receita">
         <button id="btn-open" type="button" class="tb-btn" title="Abrir receita salva ou exemplo">
@@ -39,13 +59,10 @@
     </div>
 
     <div class="topbar-right">
+      <div class="status-cluster" aria-label="Estado do robô">
       <div id="makita-do-pill" class="makita-do-pill off" role="status" title="Estado instantâneo da saída digital (DO) da pistola Makita">
         <span class="mk-led" aria-hidden="true"></span>
-        <span id="makita-do-text">Makita DO 0: OFF</span>
-      </div>
-      <div id="live-tcp-pill" class="tcp-pill mono" hidden title="Posição ao vivo do TCP na Base do robô (mm)">
-        <span class="tcp-dot" aria-hidden="true"></span>
-        <span id="live-tcp-text">X — · Y — · Z —</span>
+        <span id="makita-do-text">Makita OFF</span>
       </div>
       <div id="eth-link-pill" class="eth-pill disconnected" role="status" aria-label="Conexão Ethernet Modbus TCP/IP com o robô físico: desconectada" title="Ethernet Modbus TCP/IP: sem conexão com o robô físico">
         <span class="eth-dot" aria-hidden="true"></span>
@@ -54,12 +71,13 @@
       <div id="robot-pill" class="status-pill offline" role="status" title="Conexão com o HCR-14">
         <span class="pill-dot" aria-hidden="true"></span><span id="robot-pill-text">Conectando…</span>
       </div>
+      </div>
       <button id="btn-settings" type="button" class="tb-btn settings-btn" aria-expanded="false" aria-controls="settings" title="Configurações: planos de trabalho, bico, velocidade e ponte">
         <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
           <path d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4z" fill="none" stroke="currentColor" stroke-width="1.9"/>
           <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
         </svg>
-        <span class="btn-settings-lbl">Configurações</span>
+        <span class="btn-settings-lbl" hidden>Configurações</span>
       </button>
       <span class="sep-v safety-sep" aria-hidden="true"></span>
       <button id="btn-estop" type="button" class="estop-btn" title="Parada por software: interrompe a sequência e desliga a Makita. Para parada IMEDIATA use o E-STOP físico do Teach Pendant.">
@@ -74,7 +92,10 @@
     <!-- ============================== SEQUÊNCIA & CAM (ESQUERDA) ============================== -->
     <aside id="rail-left" class="sidebar rail" aria-label="Peça, juntas e sequência">
       <div class="side-head">
-        <span class="side-title">CAM &amp; Sequência</span>
+        <div class="side-title-wrap">
+          <span id="rail-title" class="side-title">Trajeto manual</span>
+          <small id="rail-sub" class="side-sub">Formas e trajetórias na mesa</small>
+        </div>
         <div class="side-head-acts">
           <button id="btn-clear" type="button" class="tiny-btn quiet" title="Remover todas as etapas da sequência">Limpar</button>
           <button id="left-collapse" type="button" class="icon-btn quiet rail-collapse-btn" title="Recolher painel esquerdo" aria-label="Recolher painel esquerdo">
@@ -83,88 +104,73 @@
         </div>
       </div>
 
-      <div class="deposition-box" id="deposition-box">
-        <label class="makita-master" title="Ao marcar: no 1º ponto liga a pistola Makita, ativa o Wait configurado e deposita até o ponto final, desligando no fim.">
-          <input id="makita-master" type="checkbox" />
-          <span class="switch" aria-hidden="true"></span>
-          <span class="mm-text-wrap">
-            <span class="mm-text">Depositar ao longo da trajetória</span>
-            <small id="makita-master-sub" class="mm-sub">Não depositar — apenas movimentar o robô</small>
-          </span>
-        </label>
-        <div class="deposition-wait" id="deposition-wait-row">
-          <div class="dw-top">
-            <label class="dw-label" for="makita-wait-select">Wait inicial</label>
-            <select id="makita-wait-select" class="dw-select" aria-label="Tempo de Wait antes de iniciar a deposição">
-              <option value="0">0 s (sem espera)</option>
-              <option value="0.1">0,1 s</option>
-              <option value="0.25">0,25 s</option>
-              <option value="0.5">0,5 s</option>
-              <option value="1">1,0 s</option>
-              <option value="1.5">1,5 s</option>
-              <option value="2">2,0 s</option>
-              <option value="3">3,0 s</option>
-              <option value="5">5,0 s</option>
-              <option id="makita-wait-custom-opt" value="custom">Outro…</option>
-            </select>
-            <button id="makita-wait-edit" type="button" class="tiny-btn dw-edit-btn" hidden title="Editar valor personalizado de Wait">✎</button>
-          </div>
-          <div id="makita-wait-custom-wrap" class="dw-custom-row" hidden>
-            <span class="num-wrap dw-custom">
-              <input id="makita-wait-custom" type="number" min="0" max="1000" step="any" placeholder="0 a 1000" aria-label="Wait personalizado em segundos (0 a 1000)" />
-              <span class="num-unit">s</span>
-            </span>
-            <button id="makita-wait-apply" type="button" class="tiny-btn dw-apply-btn" title="Confirmar valor (Enter)">OK</button>
-          </div>
-        </div>
+      <div class="rail-tabs" role="tablist" aria-label="Etapas do modo" data-modes="cad vision profilometer">
+        <button id="ltab-cam" type="button" role="tab" aria-selected="false" aria-controls="lpane-cam" class="rail-tab"><b class="step-n">1</b><span id="ltab-cam-label">Peça</span><span id="ltab-cam-badge" class="tab-count" hidden>0</span></button>
+        <button id="ltab-seq" type="button" role="tab" aria-selected="true" aria-controls="lpane-seq" class="rail-tab active"><b class="step-n">2</b><span>Trajeto</span><span id="ltab-seq-badge" class="tab-count" hidden>0</span></button>
       </div>
 
-      <div class="rail-tabs" role="tablist" aria-label="Modo do painel esquerdo">
-        <button id="ltab-cam" type="button" role="tab" aria-selected="false" aria-controls="lpane-cam" class="rail-tab"><span>Peça</span><span id="ltab-cam-badge" class="tab-count" hidden>0</span></button>
-        <button id="ltab-seq" type="button" role="tab" aria-selected="true" aria-controls="lpane-seq" class="rail-tab active"><span>Trajeto</span><span id="ltab-seq-badge" class="tab-count" hidden>0</span></button>
-      </div>
-
-      <!-- Painel CAM (CAD + Visão) -->
+      <!-- Painel de origem da peça (CAD / Câmera / Perfilômetro) -->
       <div id="lpane-cam" class="rail-pane cam-panel" role="tabpanel" aria-labelledby="ltab-cam" hidden>
-        <!-- Estado A: Nenhuma peça/foto carregada -->
+        <!-- Estado A: nada carregado — cada modo mostra só a sua entrada -->
         <div id="cam-empty-state" class="cam-box">
-          <div class="seg wide" id="cam-source-seg" role="group" aria-label="Origem da peça">
-            <button type="button" data-src="cad" class="active" aria-pressed="true">CAD</button>
-            <button type="button" data-src="vision" aria-pressed="false">Câmera</button>
-            <button type="button" data-src="profilometer" aria-pressed="false">Perfilômetro</button>
-          </div>
-
-          <div id="cam-cad-box" class="cam-box">
+          <div id="cam-cad-box" class="cam-box mode-empty">
+            <div class="mode-intro">
+              <span class="mi-ico" aria-hidden="true"><svg viewBox="0 0 20 20" width="20" height="20"><path d="M10 2.5l6.5 3.6v7.8L10 17.5l-6.5-3.6V6.1z M3.8 6.2L10 9.8l6.2-3.6 M10 9.8v7.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg></span>
+              <div>
+                <strong>Juntas a partir do CAD</strong>
+                <p>Importe a montagem; as juntas entre peças são detectadas automaticamente.</p>
+              </div>
+            </div>
             <input id="cad-file-input" type="file" accept=".obj,.stl,.step,.stp" multiple hidden />
             <button id="btn-cad-import" type="button" class="primary-btn full">Abrir arquivo CAD (.obj / .stl)</button>
-            <div class="cam-subhead">Exemplos</div>
+            <label class="inline-field" for="cad-scale">Unidade do arquivo
+              <select id="cad-scale" class="cam-select" aria-label="Unidade do arquivo CAD">
+                <option value="1" selected>mm</option>
+                <option value="1000">metros → mm</option>
+              </select>
+            </label>
+            <div class="cam-subhead">Ou teste com um exemplo</div>
             <div id="cam-demo-list" class="cam-demo-list"></div>
           </div>
 
-          <div id="cam-vis-box" class="cam-box" hidden>
+          <div id="cam-vis-box" class="cam-box mode-empty" hidden>
+            <div class="mode-intro">
+              <span class="mi-ico" aria-hidden="true"><svg viewBox="0 0 20 20" width="20" height="20"><path d="M3 6.5a1.5 1.5 0 0 1 1.5-1.5h2l1.2-1.8h4.6L13.5 5h2A1.5 1.5 0 0 1 17 6.5v8a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="10" cy="10.3" r="3" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></span>
+              <div>
+                <strong>Fendas a partir da foto</strong>
+                <p>Foto da bancada com o ArUco no canto da mesa; o canto C0 vira a origem (0, 0, 0).</p>
+              </div>
+            </div>
             <input id="vis-file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
             <button id="btn-vis-import" type="button" class="primary-btn full">Abrir foto da bancada</button>
-            <div class="cam-subhead">Exemplos</div>
+            <div class="cam-subhead">Ou teste com um exemplo</div>
             <div class="cam-demo-list">
               <button id="btn-vis-demo-plates" type="button" class="cam-demo-btn">
-                <strong>2 Placas Metálicas + ArUco (50 mm)</strong>
-                <small>Fenda entre chapas ancorada em C0 (0,0,0)</small>
+                <strong>2 placas metálicas + ArUco</strong>
+                <small>Fenda entre chapas, ancorada em C0 (0, 0, 0)</small>
               </button>
               <button id="btn-vis-demo" type="button" class="cam-demo-btn">
-                <strong>Bancada com 3 Fendas + ArUco</strong>
-                <small>Senoide, contorno fechado e reta planar</small>
+                <strong>Bancada com 3 fendas + ArUco</strong>
+                <small>Senoide, contorno fechado e reta</small>
               </button>
             </div>
           </div>
 
-          <div id="cam-prof-box" class="cam-box" hidden>
+          <div id="cam-prof-box" class="cam-box mode-empty" hidden>
+            <div class="mode-intro">
+              <span class="mi-ico" aria-hidden="true"><svg viewBox="0 0 20 20" width="20" height="20"><path d="M10 2.5v4.5 M10 7L4 13 M10 7l6 6 M2.5 14.5c1.5 0 1.5-1.5 3-1.5s1.5 1.5 3 1.5 1.5-2.5 3-2.5 1.5 2.5 3 2.5 1.5-1.5 3-1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+              <div>
+                <strong>Fendas a partir do laser 3D</strong>
+                <p>Nuvem XYZ no referencial do ArUco; as fendas saem da profundidade real medida.</p>
+              </div>
+            </div>
             <input id="prof-file-input" type="file" accept=".csv,.xyz,.txt,.npy" hidden />
             <button id="btn-prof-import" type="button" class="primary-btn full">Abrir nuvem 3D (.csv / .xyz / .npy)</button>
-            <div class="cam-subhead">Exemplos</div>
+            <div class="cam-subhead">Ou teste com um exemplo</div>
             <div class="cam-demo-list">
               <button id="btn-prof-demo" type="button" class="cam-demo-btn">
-                <strong>2 Placas Metálicas (Laser 3D)</strong>
-                <small>Chapas em Z=0 com fenda no frame ArUco</small>
+                <strong>2 placas metálicas (laser 3D)</strong>
+                <small>Chapas de 8 mm com fenda de ~4 mm de profundidade</small>
               </button>
             </div>
           </div>
@@ -210,22 +216,14 @@
           <button id="btn-cam-sim" type="button" class="primary-btn full" disabled>▶ Simular selagem</button>
 
           <details id="cam-advanced-details" class="cam-details">
-            <summary>Peças, posição e filtros</summary>
+            <summary id="cam-advanced-summary">Ajustes da detecção</summary>
             <div class="cam-details-body">
-              <div id="cam-parts-section" class="cam-section" hidden>
-                <div class="cam-subhead">Peças</div>
-                <div id="cam-parts-list" class="cam-parts-list"></div>
-              </div>
 
               <div id="cam-place-box" class="cam-subbox" hidden>
                 <div class="cam-subhead">Posição na mesa</div>
                 <div class="cam-btn-row">
                   <button id="btn-place-ground" type="button" class="tiny-btn">Apoiar Z=0</button>
                   <button id="btn-place-center" type="button" class="tiny-btn">Centralizar</button>
-                  <select id="cad-scale" class="cam-select" aria-label="Unidade do arquivo CAD">
-                    <option value="1" selected>mm</option>
-                    <option value="1000">m → mm</option>
-                  </select>
                 </div>
                 <div class="grid-2">
                   <label for="place-dx">X<span class="num-wrap"><input id="place-dx" type="number" step="5" value="0" /><span class="num-unit">mm</span></span></label>
@@ -248,10 +246,11 @@
 
               <div id="cam-vis-opts-box" class="cam-subbox" hidden>
                 <div class="cam-subhead">Calibração &amp; imagem</div>
-                <div class="grid-3">
-                  <label for="vis-aruco-mm">ArUco<span class="num-wrap"><input id="vis-aruco-mm" type="number" min="10" max="300" step="0.5" value="50" /><span class="num-unit">mm</span></span></label>
-                  <label for="vis-width-mm">Larg.<span class="num-wrap"><input id="vis-width-mm" type="number" min="50" max="1500" step="10" value="300" /><span class="num-unit">mm</span></span></label>
-                  <label for="vis-thresh-c">Contr.<span class="num-wrap"><input id="vis-thresh-c" type="number" min="2" max="30" step="1" value="8" /><span class="num-unit">C</span></span></label>
+                <div class="grid-2">
+                  <label for="vis-aruco-mm">Lado do ArUco<span class="num-wrap"><input id="vis-aruco-mm" type="number" min="10" max="300" step="0.5" value="50" /><span class="num-unit">mm</span></span></label>
+                  <label for="vis-width-mm" title="Largura real da foto, usada só se o ArUco não for encontrado">Larg. foto<span class="num-wrap"><input id="vis-width-mm" type="number" min="50" max="1500" step="10" value="300" /><span class="num-unit">mm</span></span></label>
+                  <label for="vis-thresh-c" title="Maior = só fendas mais escuras/contrastadas">Contraste<span class="num-wrap"><input id="vis-thresh-c" type="number" min="2" max="30" step="1" value="8" /><span class="num-unit">C</span></span></label>
+                  <label for="vis-min-len">Comp. mín.<span class="num-wrap"><input id="vis-min-len" type="number" min="2" max="500" step="1" value="15" /><span class="num-unit">mm</span></span></label>
                 </div>
                 <div class="grid-2">
                   <label for="vis-origin-mode">Origem
@@ -269,6 +268,16 @@
                 </div>
                 <button id="btn-vis-redetect" type="button" class="ghost-btn full">Reprocessar foto</button>
               </div>
+
+              <div id="cam-prof-opts-box" class="cam-subbox" hidden>
+                <div class="cam-subhead">Detecção 3D (laser)</div>
+                <div class="grid-3">
+                  <label for="prof-min-depth" title="Rebaixo mínimo abaixo da superfície para contar como fenda">Prof. mín.<span class="num-wrap"><input id="prof-min-depth" type="number" min="0.1" max="50" step="0.1" value="0.6" /><span class="num-unit">mm</span></span></label>
+                  <label for="prof-min-len">Comp. mín.<span class="num-wrap"><input id="prof-min-len" type="number" min="2" max="500" step="1" value="15" /><span class="num-unit">mm</span></span></label>
+                  <label for="prof-npts" title="Pontos por junta após suavização B-spline">Pontos<span class="num-wrap"><input id="prof-npts" type="number" min="10" max="400" step="5" value="60" /><span class="num-unit">pts</span></span></label>
+                </div>
+                <button id="btn-prof-redetect" type="button" class="ghost-btn full">Redetectar fendas</button>
+              </div>
             </div>
           </details>
         </div>
@@ -280,12 +289,12 @@
 
         <button id="btn-add" type="button" class="add-btn">
           <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-          Adicionar forma ou ação
+          <span id="btn-add-label">Adicionar forma ou ação</span>
         </button>
 
         <details id="rail-more" class="rail-more">
           <summary class="rail-more-sum">
-            <span>Mais: repetir e comandos</span>
+            <span id="rail-more-label">Mais: repetir e comandos</span>
             <span id="rail-more-badge" class="rail-more-badge" hidden>×1</span>
           </summary>
           <div class="rail-more-body">
@@ -311,7 +320,7 @@
               </details>
             </div>
 
-            <form id="cmd-form" class="cmd-form" autocomplete="off">
+            <form id="cmd-form" class="cmd-form" autocomplete="off" data-modes="manual">
               <span class="cmd-prompt" aria-hidden="true">&gt;</span>
               <input id="cmd-input" type="text" spellcheck="false" aria-label="Atalho de comando para adicionar forma" placeholder="Circulo(0,0,45) · Retangulo(0,0,90,60)" />
             </form>
@@ -332,7 +341,7 @@
       <div class="view-tools">
         <button id="left-reopen" type="button" class="fab panel-reopen" hidden title="Abrir painel esquerdo (Sequência)" aria-label="Abrir sequência">
           <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M6 3.5L10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span>Sequência</span>
+          <span>Painel</span>
         </button>
 
         <div class="tool-group" role="group" aria-label="Vista da câmera">
@@ -346,11 +355,11 @@
         <div class="tool-group" role="group" aria-label="Ferramentas da vista 3D">
           <button id="v-robot" type="button" class="toggle active" aria-pressed="true" title="Mostrar/ocultar o HCR-14 animado (ilustrativo; caminho em escala real)">Robô</button>
           <button id="v-joints" type="button" class="toggle" aria-pressed="false" title="Mostrar/ocultar as 6 juntas (J1–J6), limites e velocidades conforme o manual do Hanwha HCR-14">Juntas</button>
-          <button id="v-seams" type="button" class="toggle active" aria-pressed="true" hidden title="Mostrar/ocultar juntas candidatas detectadas na peça CAD/Visão">Juntas peça</button>
+          <button id="v-seams" type="button" class="toggle active" aria-pressed="true" hidden data-modes="cad vision profilometer" title="Mostrar/ocultar juntas candidatas detectadas na peça CAD/Visão">Juntas peça</button>
           <button id="v-travel" type="button" class="toggle" aria-pressed="false" title="Mostrar/ocultar trajetória no ar entre uma figura e outra">No ar</button>
           <button id="v-axes" type="button" class="toggle active" aria-pressed="true" title="Mostrar ou ocultar a base ortonormal X, Y, Z">Eixos</button>
-          <button id="v-snap" type="button" class="toggle active" aria-pressed="true" title="Ímã 5 mm: ao arrastar formas paramétricas no 3D, encaixa de 5 em 5 mm e 5 em 5° (segure Alt para livre)">Ímã</button>
-          <button id="v-draw" type="button" class="toggle" aria-pressed="false" title="Desenhar caminho livre clicando no plano">Desenhar</button>
+          <button id="v-snap" data-modes="manual" type="button" class="toggle active" aria-pressed="true" title="Ímã 5 mm: ao arrastar formas paramétricas no 3D, encaixa de 5 em 5 mm e 5 em 5° (segure Alt para livre)">Ímã</button>
+          <button id="v-draw" data-modes="manual" type="button" class="toggle" aria-pressed="false" title="Desenhar caminho livre clicando no plano">Desenhar</button>
           <span class="tg-sep" aria-hidden="true"></span>
           <button id="v-points" type="button" class="toggle icon-only" aria-pressed="false" title="Mostrar pontos no 3D e abrir aba Pontos" aria-label="Mostrar pontos no 3D">
             <svg viewBox="0 0 18 18" width="14" height="14" aria-hidden="true"><circle cx="4.5" cy="13.5" r="1.8" fill="currentColor"/><circle cx="9" cy="6.5" r="1.8" fill="currentColor"/><circle cx="13.8" cy="11.5" r="1.8" fill="currentColor"/><path d="M4.5 13.5L9 6.5l4.8 5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2 2"/></svg>
@@ -395,11 +404,15 @@
       <div class="stage-footer">
         <div class="legend" aria-label="Legenda da trajetória">
           <span><i class="sw sw-seal" aria-hidden="true"></i>Na peça</span>
-          <span><i class="sw sw-cand" aria-hidden="true"></i>Candidata</span>
+          <span data-modes="cad vision profilometer"><i class="sw sw-cand" aria-hidden="true"></i>Candidata</span>
           <span><i class="sw sw-mk" aria-hidden="true"></i>Selante</span>
           <span><i class="sw sw-air" aria-hidden="true"></i>No ar</span>
           <span><i class="sw sw-safe" aria-hidden="true"></i>Limite</span>
           <span><i class="sw sw-tcp" aria-hidden="true"></i>Robô</span>
+        </div>
+        <div id="live-tcp-pill" class="tcp-pill mono" hidden title="Posição ao vivo do TCP na Base do robô (mm)">
+        <span class="tcp-dot" aria-hidden="true"></span>
+        <span id="live-tcp-text">X — · Y — · Z —</span>
         </div>
         <div class="hint-wrap">
           <button id="hint-trigger" type="button" class="hint-trigger" aria-label="Controles da câmera 3D" aria-describedby="hint-bar">?</button>
@@ -514,8 +527,8 @@
         <button id="settings-close" type="button" class="tiny-btn">Fechar</button>
       </div>
       <div class="cfg-tabs" role="tablist" aria-label="Categorias de configuração">
-        <button id="cfg-tab-frame" type="button" role="tab" aria-selected="true" aria-controls="cfg-pane-frame" data-cfg-tab="frame" class="cfg-tab active">Peça</button>
-        <button id="cfg-tab-sensor" type="button" role="tab" aria-selected="false" aria-controls="cfg-pane-sensor" data-cfg-tab="sensor" class="cfg-tab">Sensor</button>
+        <button id="cfg-tab-frame" type="button" role="tab" aria-selected="true" aria-controls="cfg-pane-frame" data-cfg-tab="frame" class="cfg-tab active">Plano</button>
+        <button id="cfg-tab-sensor" type="button" role="tab" aria-selected="false" aria-controls="cfg-pane-sensor" data-cfg-tab="sensor" class="cfg-tab" data-modes="vision profilometer"><span id="cfg-tab-sensor-label">Sensor</span></button>
         <button id="cfg-tab-tool" type="button" role="tab" aria-selected="false" aria-controls="cfg-pane-tool" data-cfg-tab="tool" class="cfg-tab">Bico &amp; Makita</button>
         <button id="cfg-tab-speed" type="button" role="tab" aria-selected="false" aria-controls="cfg-pane-speed" data-cfg-tab="speed" class="cfg-tab">Velocidade</button>
         <button id="cfg-tab-bridge" type="button" role="tab" aria-selected="false" aria-controls="cfg-pane-bridge" data-cfg-tab="bridge" class="cfg-tab">Ponte</button>
@@ -601,11 +614,11 @@
               <select id="fid-mount-mode" class="cam-select">
                 <option value="eye_in_hand">Eye-in-Hand (suporte no punho Makita)</option>
                 <option value="eye_to_hand">Eye-to-Hand (pórtico fixo na base)</option>
-                <option value="dual_aruco">Dual-ArUco (ID 0 mesa + ID 1 robô)</option>
+                <option value="dual_aruco" data-modes="vision">Dual-ArUco (ID 0 mesa + ID 1 robô)</option>
                 <option value="tcp_3pt">Manual (Calibrar 3 pts TCP)</option>
               </select>
             </label>
-            <div class="grid-2">
+            <div class="grid-2" data-modes="vision">
               <label for="fid-dict">Dicionário ArUco
                 <select id="fid-dict" class="cam-select">
                   <option value="DICT_4X4_50">DICT_4X4_50 (padrão)</option>
@@ -621,7 +634,7 @@
               </label>
             </div>
             <div class="grid-2">
-              <label for="fid-id">ID marcador mesa<span class="num-wrap"><input id="fid-id" type="number" min="0" max="999" step="1" value="0" /><span class="num-unit">ID</span></span></label>
+              <label for="fid-id" data-modes="vision">ID marcador mesa<span class="num-wrap"><input id="fid-id" type="number" min="0" max="999" step="1" value="0" /><span class="num-unit">ID</span></span></label>
               <label for="fid-size">Lado aferido<span class="num-wrap"><input id="fid-size" type="number" min="5" max="500" step="0.1" value="50" /><span class="num-unit">mm</span></span></label>
             </div>
           </div>
@@ -641,9 +654,9 @@
             <div class="cam-details-body">
               <p class="hint">Cotas do suporte 3D relativas ao flange/TCP (<code>^E T_S</code> / <code>^B T_S</code>):</p>
               <div class="grid-3">
-                <label for="fid-sx">X<span class="num-wrap"><input id="fid-sx" type="number" step="0.5" value="0" /><span class="num-unit">mm</span></span></label>
-                <label for="fid-sy">Y<span class="num-wrap"><input id="fid-sy" type="number" step="0.5" value="65" /><span class="num-unit">mm</span></span></label>
-                <label for="fid-sz">Z<span class="num-wrap"><input id="fid-sz" type="number" step="0.5" value="-80" /><span class="num-unit">mm</span></span></label>
+                <label for="fid-sx">X<span class="num-wrap"><input id="fid-sx" type="number" step="0.5" value="-100" /><span class="num-unit">mm</span></span></label>
+                <label for="fid-sy">Y<span class="num-wrap"><input id="fid-sy" type="number" step="0.5" value="0" /><span class="num-unit">mm</span></span></label>
+                <label for="fid-sz">Z<span class="num-wrap"><input id="fid-sz" type="number" step="0.5" value="-62" /><span class="num-unit">mm</span></span></label>
                 <label for="fid-srx">Rx<span class="num-wrap"><input id="fid-srx" type="number" step="0.5" value="0" /><span class="num-unit">°</span></span></label>
                 <label for="fid-sry">Ry<span class="num-wrap"><input id="fid-sry" type="number" step="0.5" value="0" /><span class="num-unit">°</span></span></label>
                 <label for="fid-srz">Rz<span class="num-wrap"><input id="fid-srz" type="number" step="0.5" value="0" /><span class="num-unit">°</span></span></label>
@@ -766,6 +779,41 @@
         <span id="m-length" class="metric"></span>
         <span id="m-time" class="metric"></span>
       </div>
+      <div class="deposition-box compact" id="deposition-box">
+        <label class="makita-master" title="Ao marcar: no 1º ponto liga a pistola Makita, ativa o Wait configurado e deposita até o ponto final, desligando no fim.">
+          <input id="makita-master" type="checkbox" />
+          <span class="switch" aria-hidden="true"></span>
+          <span class="mm-text-wrap">
+            <span class="mm-text">Aplicar selante</span>
+            <small id="makita-master-sub" class="mm-sub">Não depositar — apenas movimentar o robô</small>
+          </span>
+        </label>
+        <div class="deposition-wait" id="deposition-wait-row">
+          <div class="dw-top">
+            <label class="dw-label" for="makita-wait-select">Wait</label>
+            <select id="makita-wait-select" class="dw-select" aria-label="Tempo de Wait antes de iniciar a deposição">
+              <option value="0">0 s (sem espera)</option>
+              <option value="0.1">0,1 s</option>
+              <option value="0.25">0,25 s</option>
+              <option value="0.5">0,5 s</option>
+              <option value="1">1,0 s</option>
+              <option value="1.5">1,5 s</option>
+              <option value="2">2,0 s</option>
+              <option value="3">3,0 s</option>
+              <option value="5">5,0 s</option>
+              <option id="makita-wait-custom-opt" value="custom">Outro…</option>
+            </select>
+            <button id="makita-wait-edit" type="button" class="tiny-btn dw-edit-btn" hidden title="Editar valor personalizado de Wait">✎</button>
+          </div>
+          <div id="makita-wait-custom-wrap" class="dw-custom-row" hidden>
+            <span class="num-wrap dw-custom">
+              <input id="makita-wait-custom" type="number" min="0" max="1000" step="any" placeholder="0 a 1000" aria-label="Wait personalizado em segundos (0 a 1000)" />
+              <span class="num-unit">s</span>
+            </span>
+            <button id="makita-wait-apply" type="button" class="tiny-btn dw-apply-btn" title="Confirmar valor (Enter)">OK</button>
+          </div>
+        </div>
+      </div>
       <div class="flow">
         <button id="btn-sim" type="button" class="flow-btn"><b>1</b> Simular</button>
         <span class="flow-arrow" aria-hidden="true">›</span>
@@ -792,8 +840,8 @@
     <div class="modal-card palette-card" role="dialog" aria-modal="true" aria-labelledby="palette-title">
       <div class="pal-head"><h3 id="palette-title">Adicionar à sequência</h3><button id="palette-close" type="button" class="tiny-btn">Fechar</button></div>
       <div class="pal-tabs" role="tablist" aria-label="Categorias de trajetória">
-        <button id="pal-tab-presets" type="button" role="tab" aria-selected="true" aria-controls="pal-pane-presets" data-pal-tab="presets" class="pal-tab active">Trajetórias Prontas</button>
-        <button id="pal-tab-shapes" type="button" role="tab" aria-selected="false" aria-controls="pal-pane-shapes" data-pal-tab="shapes" class="pal-tab">Formas</button>
+        <button id="pal-tab-presets" type="button" role="tab" aria-selected="true" aria-controls="pal-pane-presets" data-pal-tab="presets" class="pal-tab active" data-modes="manual">Trajetórias Prontas</button>
+        <button id="pal-tab-shapes" type="button" role="tab" aria-selected="false" aria-controls="pal-pane-shapes" data-pal-tab="shapes" class="pal-tab" data-modes="manual">Formas</button>
         <button id="pal-tab-actions" type="button" role="tab" aria-selected="false" aria-controls="pal-pane-actions" data-pal-tab="actions" class="pal-tab">Ações</button>
       </div>
 

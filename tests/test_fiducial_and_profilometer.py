@@ -266,6 +266,40 @@ class TestFiducialAndProfilometerHttp(unittest.TestCase):
         self.assertEqual(prof_res["scene"]["source"], "profilometer_3d")
         self.assertGreaterEqual(len(prof_res["candidate_seams"]), 1)
 
+    def test_redetect_dispatches_per_mode_without_resending_input(self) -> None:
+        # Perfilômetro: a nuvem fica no servidor; só os parâmetros 3D mudam
+        code, prof = self._req("POST", "/scene/profilometer", {"demo": True, "min_depth_mm": 0.6})
+        self.assertEqual(code, 200)
+        self.assertEqual(prof["scene"]["detect_opts"]["min_depth_mm"], 0.6)
+        n_default = len(prof["candidate_seams"])
+        self.assertGreaterEqual(n_default, 1)
+
+        code, strict = self._req("POST", "/scene/redetect", {"min_depth_mm": 20.0})
+        self.assertEqual(code, 200)
+        self.assertEqual(strict["scene"]["source"], "profilometer_3d")
+        self.assertEqual(strict["scene"]["detect_opts"]["min_depth_mm"], 20.0)
+        self.assertEqual(len(strict["candidate_seams"]), 0)  # fenda tem ~4 mm de profundidade
+
+        code, back = self._req("POST", "/scene/redetect", {"min_depth_mm": 0.6})
+        self.assertEqual(code, 200)
+        self.assertEqual(len(back["candidate_seams"]), n_default)
+
+        # Câmera: a foto (demo) fica no servidor; reprocessa com novo contraste sem reenviar
+        code, vis = self._req("POST", "/scene/vision", {"demo": "two_plates", "threshold_c": 8})
+        self.assertEqual(code, 200)
+        code, vis2 = self._req("POST", "/scene/redetect", {"threshold_c": 12, "min_length_mm": 20})
+        self.assertEqual(code, 200)
+        self.assertEqual(vis2["scene"]["source"], "vision_image")
+        self.assertEqual(vis2["scene"]["vision_opts"]["threshold_c"], 12.0)
+        self.assertEqual(vis2["scene"]["vision_opts"]["min_length_mm"], 20.0)
+        self.assertTrue(vis2["scene"]["aruco_detected"])
+
+        # Sem cena: erro legível em vez de 500
+        self._req("DELETE", "/scene")
+        code, err = self._req("POST", "/scene/redetect", {})
+        self.assertEqual(code, 400)
+        self.assertIn("Nenhuma", err["error"])
+
     def test_effector_baumer_assembly_obj_and_default_sensor_pose(self) -> None:
         import cad_seams
 

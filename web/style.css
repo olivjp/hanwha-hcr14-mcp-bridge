@@ -3098,3 +3098,218 @@ kbd {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ================================================================== MODOS DE TRABALHO (v5)
+ * O <body data-mode> define o modo ativo; qualquer elemento com data-modes="..." só aparece
+ * nos modos listados. Assim cada modo expõe apenas as suas ferramentas.
+ */
+body[data-mode="manual"] [data-modes]:not([data-modes~="manual"]),
+body[data-mode="cad"] [data-modes]:not([data-modes~="cad"]),
+body[data-mode="vision"] [data-modes]:not([data-modes~="vision"]),
+body[data-mode="profilometer"] [data-modes]:not([data-modes~="profilometer"]) {
+  display: none !important;
+}
+
+/* Seletor de modo na barra superior */
+.mode-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background-color var(--ease), color var(--ease), box-shadow var(--ease);
+}
+.mode-btn svg { flex: none; opacity: 0.75; }
+.mode-btn:hover { color: var(--ink); background: rgba(255, 255, 255, 0.6); }
+.mode-btn.active {
+  background: var(--surface);
+  color: var(--accent-text);
+  border-color: var(--border);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
+}
+.mode-btn.active svg { opacity: 1; }
+
+/* Pílulas de estado agrupadas num único bloco */
+.status-cluster {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+.status-cluster > * { border-color: transparent !important; }
+
+/* Cabeçalho do painel esquerdo com título + subtítulo do modo */
+.side-title-wrap { display: flex; flex-direction: column; min-width: 0; }
+.side-sub {
+  font-size: 11px;
+  color: var(--muted);
+  padding-left: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rail-tab .step-n {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  font-size: 10px;
+  font-weight: 700;
+  background: var(--surface-3);
+  color: var(--muted);
+}
+.rail-tab.active .step-n { background: var(--accent); color: #ffffff; }
+
+/* Estado vazio por modo */
+.mode-empty { gap: 10px; }
+.mode-intro {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px;
+  border-radius: var(--radius);
+  background: linear-gradient(180deg, var(--accent-soft), var(--surface));
+  border: 1px solid var(--accent-border);
+}
+.mode-intro .mi-ico {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  background: var(--surface);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
+}
+.mode-intro strong { display: block; font-size: 13px; color: var(--ink); margin-bottom: 2px; }
+.mode-intro p { margin: 0; font-size: 11.5px; line-height: 1.4; color: var(--ink-2); }
+.mode-steps {
+  list-style: none;
+  counter-reset: ms;
+  display: flex;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+}
+.mode-steps li {
+  counter-increment: ms;
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-2);
+  padding: 5px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mode-steps li::before {
+  content: counter(ms);
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 9.5px;
+  font-weight: 700;
+}
+.mode-empty .primary-btn.full { margin-top: 0; height: 34px; font-size: 13px; }
+.inline-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.inline-field .cam-select { min-width: 120px; }
+
+/* Selante (Makita) agora mora na barra inferior, junto de Simular/Armar/Executar */
+.deposition-box.compact {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  padding: 3px 10px 3px 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.deposition-box.compact .mm-sub { display: none; }
+.deposition-box.compact .mm-text { font-size: 12.5px; white-space: nowrap; }
+.deposition-box.compact .deposition-wait {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding-top: 0;
+  padding-left: 10px;
+  border-top: none;
+  border-left: 1px solid rgba(148, 163, 184, 0.4);
+}
+.deposition-box.compact .dw-select { width: 118px; flex: none; height: 24px; }
+.deposition-box.compact .dw-custom { width: 96px; flex: none; height: 24px; }
+.deposition-box.compact .dw-apply-btn,
+.deposition-box.compact .dw-edit-btn { height: 24px; }
+.actions .flow { margin-left: 2px; }
+
+@media (max-width: 1240px) {
+  .mode-btn { padding: 0 8px; font-size: 12px; gap: 5px; }
+  .recipe-box .tb-btn span { display: none; }
+  .recipe-box .tb-btn { padding: 4px 6px; }
+  .status-cluster .eth-pill #eth-link-text { display: none; }
+}
+@media (max-width: 1100px) {
+  .deposition-box.compact .dw-label { display: none; }
+}
+@media (max-width: 1000px) {
+  .mode-btn span { display: none; }
+  .mode-btn { padding: 0 8px; }
+}
+@media (max-width: 900px) {
+  .deposition-box.compact .deposition-wait { display: none; }
+}
+
+/* TCP ao vivo agora fica no rodapé da vista 3D (era a pílula mais larga da barra superior) */
+.stage-footer #live-tcp-pill {
+  margin-left: auto;
+  pointer-events: auto;
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(6px);
+}
+.topbar .recipe-box { flex: 0 0 auto; }
+.topbar .topbar-right { margin-left: auto; }
+.tb-btn.settings-btn { width: 32px; padding: 0; }
+@media (max-width: 1060px) {
+  .stage-footer #live-tcp-pill { display: inline-flex; }
+}

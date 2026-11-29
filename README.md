@@ -18,6 +18,17 @@ python bridge_server.py --sim
 # Open http://127.0.0.1:8080/
 ```
 
+**Work modes (top bar):** each mode only shows the tools it needs, and switching modes closes the loaded scene after a confirmation.
+
+| Mode | Input | Mode-specific tools | Settings tab |
+|---|---|---|---|
+| **Manual** | Shapes, ready-made beads, freehand drawing | Draw, 5 mm snap, command line (`Circulo(0,0,45)`), full palette | — |
+| **CAD** | `.obj` / `.stl` assembly | Placement on table (X/Y/Z/Rz), seam filters (gap, min. length, hidden seams), part chips | — |
+| **Câmera** | Bench photo with ArUco `ID 0` (50 mm) | ArUco badge + plane sync, image calibration (marker size, contrast, min. length, origin/anchor) | **Câmera** (mount, dictionary, marker ID) |
+| **Perfilômetro** | XYZ point cloud (`.csv`/`.xyz`/`.txt`/`.npy`) in the ArUco frame | 3D groove detection (min. depth, min. length, points per seam) | **Perfilômetro** (mount, marker size, anchor) |
+
+`POST /scene/redetect` re-runs detection on the active scene with new parameters for every mode (CAD filters, vision options, or profilometer `min_depth_mm`/`min_length_mm`/`num_points`) without re-uploading the file.
+
 **Studio capabilities:**
 - **CAD Multi-Part CAM (`cad_seams.py` + `samples/`):** Built-in multi-part assembly demos plus `.obj`/`.stl` upload (sample housing assembly included in `samples/`), automatic 3D interface/seam detection, edge selection, external/internal disambiguation, direction flip (`⇄`), and order optimization.
 - **Vision Pipeline (`vision_seams.py`):** ArUco (`DICT_4X4_50`) bench calibration + multi-seam computer-vision contour extraction and C² B-spline fitting on the same `CandidateSeam` workflow.

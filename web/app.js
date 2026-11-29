@@ -291,6 +291,7 @@
     telemetryMetric: "temp",
     kin: { track: null, rig: null, liveQ: null, modelErr: null },
     leftTab: "seq",        // "cam" | "seq"
+    mode: "manual",        // "manual" | "cad" | "vision" | "profilometer" (modo global de trabalho)
     camSource: "cad",      // "cad" | "vision" | "profilometer"
     showCandidates: true,
     showTravel: false,
@@ -808,6 +809,16 @@
       seqBadge.textContent = String(objs.length);
       seqBadge.hidden = objs.length === 0;
     }
+    if (!objs.length && state.mode !== "manual") {
+      const m = MODES[state.mode];
+      const go = el("button", { cls: "chip", text: state.scene ? `Escolher juntas na aba ${m.tab}` : `Carregar ${m.tab.toLowerCase()}`, on: { click: () => setLeftTab("cam") } });
+      list.appendChild(el("div", { cls: "empty" }, [
+        el("strong", { text: state.scene ? "Nenhuma junta na sequência" : "Sequência vazia" }),
+        el("span", { text: state.scene ? "Marque as juntas que o robô deve selar; elas aparecem aqui na ordem de execução." : `Comece carregando ${m.noun}.` }),
+        el("div", { cls: "ex-row" }, [go]),
+      ]));
+      return;
+    }
     if (!objs.length) {
       const exRow = el("div", { cls: "ex-row" }, EXAMPLES.slice(0, 3).map((ex) => el("button", { cls: "chip", text: ex.title, on: { click: () => loadRecipe(ex.recipe, true) } })));
       list.appendChild(el("div", { cls: "empty" }, [
@@ -1141,9 +1152,9 @@
       row("Espaço", "Simular / pausar");
       row("F", "Enquadrar cena 3D");
       row("T", "Vista de cima");
-      row("Alt", "Arraste livre (sem ímã)");
+      if (state.mode === "manual") row("Alt", "Arraste livre (sem ímã)");
       row("Ctrl+Z", "Desfazer");
-      row("Ctrl+D", "Duplicar forma");
+      if (state.mode === "manual") row("Ctrl+D", "Duplicar forma");
       row("Del", "Remover selecionada");
 
       host.appendChild(el("div", { cls: "insp-empty" }, [
@@ -1858,6 +1869,7 @@
   }
 
   function setConfigTab(tab) {
+    if (tab === "sensor" && !isSensorMode()) tab = "frame";
     state.cfgTab = tab;
     document.querySelectorAll(".cfg-tab").forEach((b) => {
       const on = b.dataset.cfgTab === tab;
@@ -2457,7 +2469,7 @@
       on = !!state.status?.makita_on;
     }
     pill.className = `makita-do-pill ${on ? "on" : "off"}`;
-    txt.textContent = `Makita DO ${pin}: ${on ? "ATIVA" : "OFF"}${phase}`;
+    txt.textContent = `Makita ${on ? "ON" : "OFF"}${phase}`;
     pill.title = `Saída digital (DO ${pin}) da pistola Makita: ${on ? "ATIVA" : "DESATIVADA"}${phase}`;
   }
 
@@ -4472,7 +4484,7 @@
       pill.className = "valid-pill err";
       pill.title = state.compileError;
     } else if (!c || !c.steps?.length) {
-      pill.textContent = "Adicione uma forma";
+      pill.textContent = state.mode === "manual" ? "Adicione uma forma" : (state.scene ? "Marque uma junta" : "Carregue a peça");
       pill.className = "valid-pill warn";
       pill.title = "";
     } else if (!c.valid) {
@@ -4807,7 +4819,10 @@
   $("btn-settings").addEventListener("click", () => setSettingsOpen($("settings").hidden));
   $("settings-close").addEventListener("click", () => setSettingsOpen(false));
   $("btn-estop").addEventListener("click", estop);
-  $("btn-add").addEventListener("click", () => { $("palette").hidden = false; });
+  $("btn-add").addEventListener("click", () => {
+    if (state.mode !== "manual") setPaletteTab("actions");
+    $("palette").hidden = false;
+  });
   $("palette-close").addEventListener("click", () => { $("palette").hidden = true; });
   $("palette").addEventListener("click", (e) => { if (e.target === $("palette")) $("palette").hidden = true; });
   $("modal-ok").addEventListener("click", () => closeModal(true));
@@ -4928,12 +4943,107 @@
     if ($("cam-cad-box")) $("cam-cad-box").hidden = state.camSource !== "cad";
     if ($("cam-vis-box")) $("cam-vis-box").hidden = state.camSource !== "vision";
     if ($("cam-prof-box")) $("cam-prof-box").hidden = state.camSource !== "profilometer";
-    $("cam-source-seg").querySelectorAll("button").forEach((b) => {
-      const active = b.dataset.src === state.camSource;
-      b.classList.toggle("active", active);
-      b.setAttribute("aria-pressed", String(active));
-    });
   }
+
+  // =====================================================================================
+  // Modo global de trabalho: cada modo expõe só as suas ferramentas
+  // =====================================================================================
+  const MODES = {
+    manual: {
+      label: "Manual", title: "Trajeto manual", sub: "Formas, trajetórias prontas e desenho",
+      tab: null, scene: null, addLabel: "Adicionar forma ou ação",
+    },
+    cad: {
+      label: "CAD", title: "Peça CAD", sub: "Juntas detectadas na montagem",
+      tab: "Peça", scene: "cad_assembly", noun: "a montagem CAD", addLabel: "Adicionar ação (espera, pistola…)",
+    },
+    vision: {
+      label: "Câmera", title: "Câmera", sub: "Fendas da foto ancoradas no ArUco",
+      tab: "Foto", scene: "vision_image", noun: "a foto da bancada", addLabel: "Adicionar ação (espera, pistola…)",
+      sensorTab: "Câmera",
+    },
+    profilometer: {
+      label: "Perfilômetro", title: "Perfilômetro 3D", sub: "Fendas por profundidade real (laser)",
+      tab: "Nuvem 3D", scene: "profilometer_3d", noun: "a nuvem 3D", addLabel: "Adicionar ação (espera, pistola…)",
+      sensorTab: "Perfilômetro",
+    },
+  };
+  const MODE_STORE_KEY = "hcr14_studio_mode";
+
+  function modeForSceneSource(src) {
+    for (const [k, m] of Object.entries(MODES)) if (m.scene && m.scene === src) return k;
+    return null;
+  }
+
+  function isSensorMode(mode = state.mode) { return mode === "vision" || mode === "profilometer"; }
+
+  function applyMode(mode, { save = true, focusPanel = true } = {}) {
+    state.mode = MODES[mode] ? mode : "manual";
+    const m = MODES[state.mode];
+    document.body.dataset.mode = state.mode;
+    if (state.mode !== "manual") setCamSource(state.mode);
+    if (state.mode !== "manual" && state.drawing) stopDrawing();
+
+    document.querySelectorAll("#mode-seg .mode-btn").forEach((b) => {
+      const on = b.dataset.mode === state.mode;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", String(on));
+    });
+    if ($("rail-title")) $("rail-title").textContent = m.title;
+    if ($("rail-sub")) $("rail-sub").textContent = m.sub;
+    if ($("ltab-cam-label")) $("ltab-cam-label").textContent = m.tab || "Peça";
+    if ($("btn-add-label")) $("btn-add-label").textContent = m.addLabel;
+    if ($("rail-more-label")) $("rail-more-label").textContent = state.mode === "manual" ? "Mais: repetir e comandos" : "Mais: repetir sequência";
+    if ($("cfg-tab-sensor-label")) $("cfg-tab-sensor-label").textContent = m.sensorTab || "Sensor";
+    if (state.cfgTab === "sensor" && !isSensorMode()) setConfigTab("frame");
+    if (!$("palette").hidden && state.mode !== "manual") setPaletteTab("actions");
+
+    if (focusPanel) {
+      if (state.mode === "manual") setLeftTab("seq");
+      else {
+        const hasSeams = state.recipe && state.recipe.objects.some((o) => o.type === "seam_3d");
+        setLeftTab(state.scene && hasSeams ? "seq" : "cam");
+      }
+      if (state.leftCollapsed) setLeftCollapsed(false);
+    } else if (state.mode === "manual") {
+      setLeftTab("seq");
+    }
+    if (save) { try { localStorage.setItem(MODE_STORE_KEY, state.mode); } catch { /* ignore */ } }
+    syncCamToolButtons();
+    renderSequence();
+    renderCamPanel();
+    if (state.recipe && !selected()) renderInspector();
+    if (state.recipe) updateMetrics();
+    requestRender();
+  }
+
+  async function requestMode(mode) {
+    if (!MODES[mode] || mode === state.mode) return;
+    const sc = state.scene;
+    if (sc) {
+      const seamCount = state.recipe.objects.filter((o) => o.type === "seam_3d").length;
+      const cur = MODES[modeForSceneSource(sc.source) || state.mode];
+      const body = el("div", {}, [
+        el("p", { text: `Ao ir para ${MODES[mode].label}, ${cur.noun || "a peça carregada"} será fechada${seamCount ? ` e ${seamCount} junta(s) sairão da sequência` : ""}.` }),
+        el("p", { cls: "hint", text: "Ctrl+Z não reabre a peça; você pode carregá-la de novo depois." }),
+      ]);
+      const ok = await openModal({ title: `Trocar para ${MODES[mode].label}?`, body, okText: "Trocar de modo" });
+      if (!ok) return;
+      await clearActiveScene();
+    }
+    // Exemplo inicial intocado (Círculo + Retângulo) não faz sentido nos modos com sensor/CAD
+    const untouchedDefault = state.history.length <= 1 && state.recipe.name === EXAMPLES[0].recipe.name;
+    if (mode !== "manual" && untouchedDefault && state.recipe.objects.length) {
+      state.recipe.objects = [];
+      state.selectedId = null;
+      changed({ rerender: true, immediate: true });
+    }
+    applyMode(mode);
+  }
+
+  document.querySelectorAll("#mode-seg .mode-btn").forEach((b) => {
+    b.addEventListener("click", () => requestMode(b.dataset.mode));
+  });
 
   function syncCamToolButtons() {
     const bs = $("v-seams");
@@ -5029,6 +5139,8 @@
     if (state.status) { try { updateLiveArm(state.status); } catch { /* ignore */ } }
     syncCamToolButtons();
 
+    const sceneMode = modeForSceneSource(res.scene.source);
+    if (sceneMode && sceneMode !== state.mode) applyMode(sceneMode, { focusPanel: false });
     renderCamPanel();
     fitView();
   }
@@ -5108,9 +5220,29 @@
       aruco_size_mm: parseFloat($("vis-aruco-mm")?.value || "50") || 50,
       fallback_width_mm: parseFloat($("vis-width-mm")?.value || "300") || 300,
       threshold_c: parseFloat($("vis-thresh-c")?.value || "8") || 8,
+      min_length_mm: parseFloat($("vis-min-len")?.value || "15") || 15,
       origin_mode: $("vis-origin-mode")?.value || "fiducial",
       origin_anchor: $("vis-origin-anchor")?.value || "c0",
     };
+  }
+
+  function profOptsPayload() {
+    return {
+      min_depth_mm: parseFloat($("prof-min-depth")?.value || "0.6") || 0.6,
+      min_length_mm: parseFloat($("prof-min-len")?.value || "15") || 15,
+      num_points: parseInt($("prof-npts")?.value || "60", 10) || 60,
+    };
+  }
+
+  async function redetectActiveScene() {
+    if (!state.scene) return;
+    const isProf = state.scene.source === "profilometer_3d";
+    try {
+      const res = await api("POST", "/scene/redetect", isProf ? profOptsPayload() : visionOptsPayload());
+      state.dismissedSeamIds.clear();
+      applySceneResponse(res, { resetPreviousSeams: false });
+      toast(`${res.candidate_seams.length} fenda(s) detectada(s).`);
+    } catch (err) { toast(err.message, true, 5000); }
   }
 
   async function loadVisionDemo(demoMode = true) {
@@ -5145,7 +5277,7 @@
   async function loadProfilometerDemo() {
     try {
       state.lastFiducialDelta = null;
-      const res = await api("POST", "/scene/profilometer", { demo: true, warp_z_mm: 2.0 });
+      const res = await api("POST", "/scene/profilometer", { demo: true, warp_z_mm: 2.0, ...profOptsPayload() });
       applySceneResponse(res, { resetPreviousSeams: true });
       toast(`Perfilômetro 3D: ${res.candidate_seams.length} fenda(s) no frame ArUco.`);
     } catch (err) { toast(err.message, true, 5000); }
@@ -5160,6 +5292,7 @@
       const res = await api("POST", "/scene/profilometer", {
         file_b64: b64,
         filename: file.name,
+        ...profOptsPayload(),
       });
       applySceneResponse(res, { resetPreviousSeams: true });
       toast(`Perfilômetro (${file.name}): ${res.candidate_seams.length} fenda(s) detectada(s).`);
@@ -5317,11 +5450,24 @@
     if ($("cam-place-box")) $("cam-place-box").hidden = !isCad;
     if ($("cam-detect-box")) $("cam-detect-box").hidden = !isCad;
     if ($("cam-vis-opts-box")) $("cam-vis-opts-box").hidden = !isVis;
+    if ($("cam-prof-opts-box")) $("cam-prof-opts-box").hidden = !isProf;
     const advDet = $("cam-advanced-details");
     if (advDet) {
-      advDet.hidden = !(isCad || isVis);
-      const sum = advDet.querySelector("summary");
-      if (sum) sum.textContent = isVis ? "Ajustes da câmera" : "Peças, posição e filtros";
+      advDet.hidden = !(isCad || isVis || isProf);
+      const sum = $("cam-advanced-summary");
+      if (sum) sum.textContent = isVis ? "Ajustes da câmera" : isProf ? "Ajustes do laser 3D" : "Posição na mesa e filtros";
+    }
+    const setIfIdle = (id, v) => { const i = $(id); if (i && v !== undefined && v !== null && document.activeElement !== i) i.value = String(v); };
+    if (isProf && sc.detect_opts) {
+      setIfIdle("prof-min-depth", sc.detect_opts.min_depth_mm);
+      setIfIdle("prof-min-len", sc.detect_opts.min_length_mm);
+      setIfIdle("prof-npts", sc.detect_opts.num_points);
+    }
+    if (isVis && sc.vision_opts) {
+      setIfIdle("vis-aruco-mm", sc.vision_opts.aruco_size_mm);
+      setIfIdle("vis-width-mm", sc.vision_opts.fallback_width_mm);
+      setIfIdle("vis-thresh-c", sc.vision_opts.threshold_c);
+      setIfIdle("vis-min-len", sc.vision_opts.min_length_mm);
     }
     if ($("btn-seams-restore")) $("btn-seams-restore").hidden = !(sc && state.dismissedSeamIds.size > 0);
 
@@ -5554,9 +5700,6 @@
 
   $("ltab-cam").addEventListener("click", () => setLeftTab("cam"));
   $("ltab-seq").addEventListener("click", () => setLeftTab("seq"));
-  $("cam-source-seg").querySelectorAll("button").forEach((b) => {
-    b.addEventListener("click", () => setCamSource(b.dataset.src));
-  });
   $("btn-cad-import").addEventListener("click", () => $("cad-file-input").click());
   $("cad-file-input").addEventListener("change", (e) => { loadCadFiles(e.target.files); e.target.value = ""; });
   $("btn-scene-clear").addEventListener("click", clearActiveScene);
@@ -5578,17 +5721,11 @@
       setConfigTab("sensor");
     });
   }
-  $("btn-vis-redetect").addEventListener("click", () => {
-    state.dismissedSeamIds.clear();
-    if (state.lastVisionImgB64) {
-      api("POST", "/scene/vision", {
-        image_b64: state.lastVisionImgB64,
-        ...visionOptsPayload(),
-      }).then((r) => applySceneResponse(r, { resetPreviousSeams: false })).catch((err) => toast(err.message, true));
-    } else {
-      const demoMode = (state.scene?.title || "").includes("Duas Placas") ? "two_plates" : true;
-      loadVisionDemo(demoMode);
-    }
+  $("btn-vis-redetect").addEventListener("click", redetectActiveScene);
+  if ($("btn-prof-redetect")) $("btn-prof-redetect").addEventListener("click", redetectActiveScene);
+  ["prof-min-depth", "prof-min-len", "prof-npts", "vis-aruco-mm", "vis-width-mm", "vis-thresh-c", "vis-min-len"].forEach((id) => {
+    const inp = $(id);
+    if (inp) inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); redetectActiveScene(); } });
   });
   $("btn-seams-all-top").addEventListener("click", () => {
     if (!state.scene) return;
@@ -6066,9 +6203,15 @@
       if (cur && cur.scene) curScene = cur;
     } catch { /* ignore */ }
 
+    let bootMode = "manual";
+    try { bootMode = localStorage.getItem(MODE_STORE_KEY) || "manual"; } catch { /* ignore */ }
+    if (curScene) bootMode = modeForSceneSource(curScene.scene.source) || bootMode;
+    state.mode = MODES[bootMode] ? bootMode : "manual";
+    document.body.dataset.mode = state.mode;
+
     if (!state.recipe) {
-      if (curScene) {
-        state.recipe = normalizeRecipe({ name: curScene.scene.title || "Selagem CAM", objects: [] });
+      if (curScene || state.mode !== "manual") {
+        state.recipe = normalizeRecipe({ name: curScene?.scene?.title || "Selagem CAM", objects: [] });
         state.selectedId = null;
       } else {
         state.recipe = normalizeRecipe(EXAMPLES[0].recipe);
@@ -6082,12 +6225,8 @@
     syncJointsButton();
     renderJointsHud();
     applyLayout({ save: false, syncCanvas: true });
-    if (curScene) {
-      applySceneResponse(curScene, { resetPreviousSeams: false });
-      setLeftTab("cam");
-    } else {
-      renderCamPanel();
-    }
+    if (curScene) applySceneResponse(curScene, { resetPreviousSeams: false });
+    applyMode(state.mode, { save: false, focusPanel: true });
     await Promise.all([pollStatus(), compileNow(), loadCadDemoList(), loadSavedPlanes(), loadFiducialConfig()]);
     fitView();
   }

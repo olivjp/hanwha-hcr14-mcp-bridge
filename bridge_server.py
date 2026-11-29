@@ -1390,7 +1390,13 @@ class BridgeController:
     def redetect_scene_seams(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         with self._scene_lock:
             cur = self._active_scene
-        if not cur or cur.get("source") != "cad_assembly":
+        if not cur:
+            raise ValueError("Nenhuma peça, foto ou nuvem 3D carregada no momento.")
+        if cur.get("source") == "profilometer_3d":
+            return self._redetect_profilometer(cur, payload)
+        if cur.get("source") == "vision_image":
+            return self._redetect_vision(cur, payload)
+        if cur.get("source") != "cad_assembly":
             raise ValueError("Nenhuma montagem CAD carregada no momento.")
         opts = self._parse_detect_opts(payload)
         seams = cad_seams.detect_assembly_seams(cur["placed_parts"], **opts)
@@ -1400,6 +1406,61 @@ class BridgeController:
                 self._active_scene["web_scene"]["detect_opts"] = opts
                 self._active_scene["candidate_seams"] = seams
         return {"ok": True, "scene": cur["web_scene"], "candidate_seams": seams}
+
+    @staticmethod
+    def _parse_profilometer_opts(raw: Any, base: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        d = {**(base or {}), **(raw if isinstance(raw, dict) else {})}
+        return {
+            "min_depth_mm": max(0.1, min(50.0, float(d.get("min_depth_mm", 0.6)))),
+            "min_length_mm": max(2.0, min(500.0, float(d.get("min_length_mm", 15.0)))),
+            "num_points": int(max(10, min(400, int(d.get("num_points", 60))))),
+        }
+
+    @staticmethod
+    def _parse_vision_opts(raw: Any, base: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        d = {**(base or {}), **(raw if isinstance(raw, dict) else {})}
+        return {
+            "aruco_size_mm": max(5.0, min(500.0, float(d.get("aruco_size_mm", 50.0)))),
+            "fallback_width_mm": max(20.0, min(3000.0, float(d.get("fallback_width_mm", 300.0)))),
+            "min_length_mm": max(2.0, min(500.0, float(d.get("min_length_mm", 15.0)))),
+            "threshold_c": max(1.0, min(40.0, float(d.get("threshold_c", 8.0)))),
+            "num_points": int(max(10, min(400, int(d.get("num_points", 60))))),
+            "origin_mode": "image_center" if str(d.get("origin_mode", "fiducial")) == "image_center" else "fiducial",
+            "origin_anchor": "center" if str(d.get("origin_anchor", "c0")) == "center" else "c0",
+        }
+
+    def _redetect_profilometer(self, cur: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
+        pts = cur.get("points_xyz")
+        if pts is None:
+            raise ValueError("Nuvem 3D original indisponível; recarregue o arquivo do perfilômetro.")
+        opts = self._parse_profilometer_opts(payload, cur.get("detect_opts"))
+        cfg = self._fiducial_config
+        res = profilometer_seams.detect_profilometer_seams(
+            pts,
+            marker_size_mm=float(cfg.get("marker_size_mm", 50.0)),
+            origin_anchor=str(cfg.get("origin_anchor", "c0")),
+            title=str(cur.get("title") or "Perfilômetro Laser 3D"),
+            **opts,
+        )
+        web_scene = {"id": cur["id"], **res["scene"], "detect_opts": opts}
+        seams = res["candidate_seams"]
+        with self._scene_lock:
+            if self._active_scene and self._active_scene["id"] == cur["id"]:
+                self._active_scene["detect_opts"] = opts
+                self._active_scene["web_scene"] = web_scene
+                self._active_scene["candidate_seams"] = seams
+        self.audit("scene_profilometer_redetected", seams=len(seams), **opts)
+        return {"ok": True, "scene": web_scene, "candidate_seams": seams}
+
+    def _redetect_vision(self, cur: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
+        req: Dict[str, Any] = dict(self._parse_vision_opts(payload, cur.get("vision_opts")))
+        if cur.get("demo"):
+            req["demo"] = cur["demo"]
+        elif cur.get("image_b64"):
+            req["image_b64"] = cur["image_b64"]
+        else:
+            raise ValueError("Foto original indisponível; reabra a imagem da bancada.")
+        return self.load_vision_scene(req)
 
     def transform_active_scene(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         with self._scene_lock:
@@ -1456,17 +1517,22 @@ class BridgeController:
             img_bytes = _b64.b64decode(b64)
             aruco_mm = float(payload.get("aruco_size_mm", cfg.get("marker_size_mm", 50.0)))
 
+        vopts = self._parse_vision_opts({
+            **payload,
+            "aruco_size_mm": aruco_mm,
+            "origin_anchor": payload.get("origin_anchor", cfg.get("origin_anchor", "c0")),
+        })
         res = vision_seams.detect_vision_seams(
             img_bytes,
-            aruco_size_mm=aruco_mm,
-            fallback_width_mm=float(payload.get("fallback_width_mm", 300.0)),
-            min_length_mm=float(payload.get("min_length_mm", 15.0)),
-            threshold_c=float(payload.get("threshold_c", 8.0)),
-            num_points=int(payload.get("num_points", 60)),
-            origin_mode=str(payload.get("origin_mode", "fiducial")),
+            aruco_size_mm=vopts["aruco_size_mm"],
+            fallback_width_mm=vopts["fallback_width_mm"],
+            min_length_mm=vopts["min_length_mm"],
+            threshold_c=vopts["threshold_c"],
+            num_points=vopts["num_points"],
+            origin_mode=vopts["origin_mode"],
             marker_id=int(payload.get("marker_id", cfg.get("marker_id", 0))),
             dictionary=str(payload.get("dictionary", cfg.get("dictionary", "auto"))),
-            origin_anchor=str(payload.get("origin_anchor", cfg.get("origin_anchor", "c0"))),
+            origin_anchor=vopts["origin_anchor"],
             intrinsics=payload.get("intrinsics") or cfg.get("camera_intrinsics"),
             enhance_metal=bool(payload.get("enhance_metal", True)),
             fixed_marker_id=int(cfg.get("fixed_marker_id", 1)) if cfg.get("mount_mode") == "dual_aruco" else None,
@@ -1482,7 +1548,11 @@ class BridgeController:
                 "source": "vision_image",
                 "web_scene": web_scene,
                 "candidate_seams": seams,
+                "demo": demo if demo else None,
+                "image_b64": None if demo else str(payload.get("image_b64") or ""),
+                "vision_opts": vopts,
             }
+        web_scene["vision_opts"] = vopts
         self.audit("scene_vision_loaded", calibration=web_scene["calibration"], seams=len(seams))
         out: Dict[str, Any] = {"ok": True, "scene": web_scene, "candidate_seams": seams}
         if payload.get("auto_sync_plane") and web_scene.get("aruco_detected"):
@@ -1516,22 +1586,24 @@ class BridgeController:
         else:
             raise ValueError("Informe 'demo: true', 'file_b64' ou 'points_xyz'.")
 
+        popts = self._parse_profilometer_opts(payload)
         res = profilometer_seams.detect_profilometer_seams(
             pts,
-            min_depth_mm=float(payload.get("min_depth_mm", 0.6)),
-            min_length_mm=float(payload.get("min_length_mm", 15.0)),
-            num_points=int(payload.get("num_points", 60)),
             marker_size_mm=float(payload.get("aruco_size_mm", cfg.get("marker_size_mm", 50.0))),
             origin_anchor=str(payload.get("origin_anchor", cfg.get("origin_anchor", "c0"))),
             title=title,
+            **popts,
         )
         scene_id = secrets.token_hex(4)
-        web_scene = {"id": scene_id, **res["scene"]}
+        web_scene = {"id": scene_id, **res["scene"], "detect_opts": popts}
         seams = res["candidate_seams"]
         with self._scene_lock:
             self._active_scene = {
                 "id": scene_id,
                 "source": "profilometer_3d",
+                "title": title,
+                "points_xyz": np.asarray(pts, dtype=np.float64),
+                "detect_opts": popts,
                 "web_scene": web_scene,
                 "candidate_seams": seams,
             }
