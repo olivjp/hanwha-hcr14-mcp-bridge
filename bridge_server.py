@@ -22,6 +22,9 @@ from modbus_transport import ChannelBusyError, CommandAborted, ModbusRobotHub
 from protocol import decode_response, encode_request, step_to_ascii_args
 from safety import SafetyLimits, SafetyValidator, SafetyViolationError
 import cad_seams
+import fiducial
+import numpy as np
+import profilometer_seams
 import vision_seams
 
 
@@ -256,9 +259,13 @@ class BridgeController:
         self.simulation = bool(settings.get("simulation", False))
         self.recipes_dir = Path(settings.get("recipes_dir", Path(__file__).resolve().parent / "recipes"))
         self.planes_path = Path(settings.get("planes_path", Path(__file__).resolve().parent / "planes.json"))
+        self.fiducial_config_path = Path(
+            settings.get("fiducial_config_path", Path(__file__).resolve().parent / "fiducial_config.json")
+        )
         self.cell_config_path = Path(
             settings.get("cell_config_path", Path(__file__).resolve().parent.parent / "05-conexao-hcr14" / "celula_config.json")
         )
+        self._fiducial_config: Dict[str, Any] = self._load_fiducial_config()
         self.web_dir = Path(settings.get("web_dir", Path(__file__).resolve().parent / "web"))
         self._job_lock = threading.Lock()
         self._state_lock = threading.Lock()  # arm/disarm/E-STOP vs. aquisição do _motion_lock
@@ -1097,16 +1104,210 @@ class BridgeController:
             ),
         }
 
-    # ------------------------------------------------------------------ Cena CAM (CAD + Visão)
+    # ------------------------------------------------------------------ Fiducial & Perfilômetro
+    def _load_fiducial_config(self) -> Dict[str, Any]:
+        if self.fiducial_config_path.exists():
+            try:
+                raw = json.loads(self.fiducial_config_path.read_text(encoding="utf-8-sig"))
+                return fiducial.merge_fiducial_config(raw)
+            except Exception:
+                pass
+        return fiducial.default_fiducial_config()
+
+    def get_fiducial_config(self) -> Dict[str, Any]:
+        return {"ok": True, "config": json.loads(json.dumps(self._fiducial_config))}
+
+    def update_fiducial_config(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
+        merged = fiducial.merge_fiducial_config({**self._fiducial_config, **(cfg or {})})
+        self.fiducial_config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.fiducial_config_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._fiducial_config = merged
+        self.audit("fiducial_config_updated", mount_mode=merged["mount_mode"], marker_id=merged["marker_id"])
+        return {"ok": True, "config": json.loads(json.dumps(merged))}
+
+    def _find_saved_plane_by_name(self, name: str) -> Optional[Dict[str, Any]]:
+        q_low = str(name or "").strip().lower()
+        for p in self._read_saved_planes_map().values():
+            if str(p.get("name", "")).strip().lower() == q_low:
+                return p
+        return None
+
+    def sync_plane_from_fiducial(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        cfg = self._fiducial_config
+        target_name = str(payload.get("plane_name") or cfg.get("target_plane_name") or "Plano ArUco (Auto)").strip()[:48]
+        ref_plane = payload.get("reference_plane") or self._find_saved_plane_by_name(target_name)
+        force = bool(payload.get("force", False))
+
+        # Modo 1: Simulação direta de deslocamento da mesa no estúdio offline
+        sim_shift = payload.get("simulate_table_shift")
+        if isinstance(sim_shift, dict):
+            base_ref = ref_plane or {
+                "name": target_name,
+                "mode": "local_2d",
+                "x": 350.0,
+                "y": 0.0,
+                "z": float(cfg.get("table_z_mm", -13.7)),
+                "rx": 0.0,
+                "ry": 0.0,
+                "rz": 0.0,
+            }
+            dx = float(sim_shift.get("dx", 0.0))
+            dy = float(sim_shift.get("dy", 0.0))
+            dz = float(sim_shift.get("dz", 0.0))
+            drz = float(sim_shift.get("drz", 0.0))
+            dist_xy = math.hypot(dx, dy)
+            if (not force) and dist_xy > float(cfg["max_shift_mm"]):
+                raise ValueError(
+                    f"Deslocamento simulado ({dist_xy:.1f} mm) excede max_shift_mm ({cfg['max_shift_mm']:.1f} mm). Use force=true para confirmar."
+                )
+            new_plane = {
+                "name": target_name,
+                "mode": "local_2d" if cfg.get("planar_lock", True) else str(base_ref.get("mode", "local_2d")),
+                "x": round(float(base_ref.get("x", 350.0)) + dx, 3),
+                "y": round(float(base_ref.get("y", 0.0)) + dy, 3),
+                "z": round(float(cfg.get("table_z_mm", -13.7)) if cfg.get("lock_z", True) else float(base_ref.get("z", -13.7)) + dz, 3),
+                "rx": 0.0 if cfg.get("planar_lock", True) else float(base_ref.get("rx", 0.0)),
+                "ry": 0.0 if cfg.get("planar_lock", True) else float(base_ref.get("ry", 0.0)),
+                "rz": round((((float(base_ref.get("rz", 0.0)) + drz + 180.0) % 360.0) - 180.0), 3),
+                "source": "fiducial_sim",
+            }
+            saved = self.save_plane(new_plane)["plane"]
+            delta = {
+                "dx": round(dx, 3),
+                "dy": round(dy, 3),
+                "dz": round(saved["z"] - float(base_ref.get("z", saved["z"])), 3),
+                "drz": round(drz, 3),
+                "dist_xy_mm": round(dist_xy, 3),
+            }
+            self.audit("fiducial_plane_synced", mode="sim_shift", plane=saved["name"], delta=delta)
+            return {
+                "ok": True,
+                "applied": True,
+                "plane": saved,
+                "delta": delta,
+                "safety_ok": True,
+                "warnings": ["Origem sincronizada com deslocamento simulado da mesa."],
+                "mount_mode": cfg["mount_mode"],
+                "approximate_intrinsics": True,
+            }
+
+        # Modo 2: Detectar em imagem enviada ou usar fiducial da cena ativa
+        T_sm: Optional[np.ndarray] = None
+        T_sf: Optional[np.ndarray] = None
+        approx_intrinsics = True
+
+        if payload.get("image_b64") or payload.get("demo"):
+            if payload.get("demo") == "two_plates":
+                sh = payload.get("demo_shift") or {}
+                img_bytes, _ = vision_seams.build_two_plates_demo_image(
+                    shift_x_mm=float(sh.get("dx", 0.0)),
+                    shift_y_mm=float(sh.get("dy", 0.0)),
+                    rot_deg=float(sh.get("drz", 0.0)),
+                )
+            elif payload.get("demo"):
+                img_bytes, _ = vision_seams.build_demo_vision_image()
+            else:
+                b64 = str(payload.get("image_b64") or "")
+                if "," in b64 and b64.startswith("data:"):
+                    b64 = b64.split(",", 1)[1]
+                import base64 as _b64
+
+                img_bytes = _b64.b64decode(b64)
+            import cv2 as _cv2
+
+            img = _cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), _cv2.IMREAD_COLOR)
+            if img is None:
+                raise ValueError("Imagem inválida para sincronização fiducial.")
+            img, _ = fiducial.undistort_if_calibrated(img, cfg.get("camera_intrinsics"))
+            gray = _cv2.cvtColor(img, _cv2.COLOR_BGR2GRAY)
+            markers = fiducial.detect_fiducial_markers(gray, dictionary=str(cfg.get("dictionary", "auto")))
+            mid = int(cfg.get("marker_id", 0))
+            if mid not in markers:
+                raise ValueError(f"Marcador ArUco ID={mid} não encontrado na imagem.")
+            p6 = fiducial.estimate_marker_pose_6d(
+                markers[mid]["corners_px"],
+                gray.shape,
+                marker_size_mm=float(cfg.get("marker_size_mm", 50.0)),
+                origin_anchor=str(cfg.get("origin_anchor", "c0")),
+                intrinsics=cfg.get("camera_intrinsics"),
+            )
+            T_sm = p6["T_sensor_marker"]
+            approx_intrinsics = bool(p6["approximate_intrinsics"])
+            fmid = int(cfg.get("fixed_marker_id", 1))
+            if fmid in markers:
+                f6 = fiducial.estimate_marker_pose_6d(
+                    markers[fmid]["corners_px"],
+                    gray.shape,
+                    marker_size_mm=float(cfg.get("marker_size_mm", 50.0)),
+                    origin_anchor=str(cfg.get("origin_anchor", "c0")),
+                    intrinsics=cfg.get("camera_intrinsics"),
+                )
+                T_sf = f6["T_sensor_marker"]
+        else:
+            with self._scene_lock:
+                cur = self._active_scene
+            fid_meta = (cur or {}).get("web_scene", {}).get("fiducial") or {}
+            if not fid_meta.get("detected") or not fid_meta.get("T_sensor_marker"):
+                raise ValueError(
+                    "Nenhuma cena com marcador ArUco 6D detectado. Carregue uma foto com ArUco primeiro."
+                )
+            T_sm = np.asarray(fid_meta["T_sensor_marker"], dtype=np.float64)
+            approx_intrinsics = bool(fid_meta.get("approximate_intrinsics", True))
+            if fid_meta.get("T_sensor_fixed_marker"):
+                T_sf = np.asarray(fid_meta["T_sensor_fixed_marker"], dtype=np.float64)
+
+        robot_pose = payload.get("robot_pose") or self.get_status().get("live_pose")
+        res = fiducial.compute_base_to_marker(
+            T_sm,
+            cfg,
+            robot_tcp_pose=robot_pose,
+            T_sensor_fixed_marker=T_sf,
+            reference_plane=ref_plane,
+        )
+        if (not res["safety_ok"]) and (not force):
+            raise ValueError(" ; ".join(res["warnings"]) + " (use force=true para sobrescrever).")
+
+        plane_to_save = dict(res["plane"])
+        plane_to_save["name"] = target_name
+        saved = self.save_plane(plane_to_save)["plane"]
+        warnings = list(res["warnings"])
+        if approx_intrinsics:
+            warnings.append("PnP usou intrínsecos aproximados; calibre a lente (K, D) para precisão < 0,5 mm.")
+        self.audit("fiducial_plane_synced", mode=cfg["mount_mode"], plane=saved["name"], delta=res["delta"])
+        return {
+            "ok": True,
+            "applied": True,
+            "plane": saved,
+            "delta": res["delta"],
+            "raw_tilt_deg": res["raw_tilt_deg"],
+            "safety_ok": res["safety_ok"],
+            "warnings": warnings,
+            "mount_mode": cfg["mount_mode"],
+            "approximate_intrinsics": approx_intrinsics,
+        }
+
+    # ------------------------------------------------------------------ Cena CAM (CAD + Visão + Perfilômetro)
     def list_scene_demos(self) -> Dict[str, Any]:
         return {
             "ok": True,
             "cad_demos": cad_seams.list_demo_assemblies(),
             "vision_demos": [
                 {
+                    "slug": "two_plates",
+                    "title": "Duas Placas Metálicas + ArUco (50 mm)",
+                    "desc": "Chapas paralelas com fenda e marcador DICT_4X4_50 ID=0 na origem (0,0,0)",
+                },
+                {
                     "slug": "bench_photo_demo",
                     "title": "Foto da Bancada (ArUco + 3 Fendas)",
                     "desc": "Chapa metálica com marcador ArUco 50 mm e 3 juntas planares",
+                },
+            ],
+            "profilometer_demos": [
+                {
+                    "slug": "two_plates_laser_3d",
+                    "title": "Demo 2 Placas · Perfilômetro Laser 3D",
+                    "desc": "Nuvem XYZ de duas chapas metálicas com empenamento Z e fenda em V/I no frame ArUco",
                 }
             ],
         }
@@ -1231,7 +1432,17 @@ class BridgeController:
         return {"ok": True, "scene": web_scene, "candidate_seams": seams}
 
     def load_vision_scene(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        if payload.get("demo"):
+        cfg = self._fiducial_config
+        demo = payload.get("demo")
+        if demo == "two_plates":
+            sh = payload.get("demo_shift") or {}
+            img_bytes, meta = vision_seams.build_two_plates_demo_image(
+                shift_x_mm=float(sh.get("dx", 0.0)),
+                shift_y_mm=float(sh.get("dy", 0.0)),
+                rot_deg=float(sh.get("drz", 0.0)),
+            )
+            aruco_mm = float(payload.get("aruco_size_mm", meta["aruco_size_mm"]))
+        elif demo:
             img_bytes, meta = vision_seams.build_demo_vision_image()
             aruco_mm = float(payload.get("aruco_size_mm", meta["aruco_size_mm"]))
         else:
@@ -1243,7 +1454,7 @@ class BridgeController:
             import base64 as _b64
 
             img_bytes = _b64.b64decode(b64)
-            aruco_mm = float(payload.get("aruco_size_mm", 50.0))
+            aruco_mm = float(payload.get("aruco_size_mm", cfg.get("marker_size_mm", 50.0)))
 
         res = vision_seams.detect_vision_seams(
             img_bytes,
@@ -1252,9 +1463,18 @@ class BridgeController:
             min_length_mm=float(payload.get("min_length_mm", 15.0)),
             threshold_c=float(payload.get("threshold_c", 8.0)),
             num_points=int(payload.get("num_points", 60)),
+            origin_mode=str(payload.get("origin_mode", "fiducial")),
+            marker_id=int(payload.get("marker_id", cfg.get("marker_id", 0))),
+            dictionary=str(payload.get("dictionary", cfg.get("dictionary", "auto"))),
+            origin_anchor=str(payload.get("origin_anchor", cfg.get("origin_anchor", "c0"))),
+            intrinsics=payload.get("intrinsics") or cfg.get("camera_intrinsics"),
+            enhance_metal=bool(payload.get("enhance_metal", True)),
+            fixed_marker_id=int(cfg.get("fixed_marker_id", 1)) if cfg.get("mount_mode") == "dual_aruco" else None,
         )
         scene_id = secrets.token_hex(4)
         web_scene = {"id": scene_id, **res["scene"]}
+        if demo == "two_plates":
+            web_scene["title"] = "Duas Placas + ArUco (50 mm)"
         seams = res["candidate_seams"]
         with self._scene_lock:
             self._active_scene = {
@@ -1264,6 +1484,58 @@ class BridgeController:
                 "candidate_seams": seams,
             }
         self.audit("scene_vision_loaded", calibration=web_scene["calibration"], seams=len(seams))
+        out: Dict[str, Any] = {"ok": True, "scene": web_scene, "candidate_seams": seams}
+        if payload.get("auto_sync_plane") and web_scene.get("aruco_detected"):
+            try:
+                out["synced_plane"] = self.sync_plane_from_fiducial({"force": bool(payload.get("force_sync", False))})
+            except Exception as exc:
+                out["sync_warning"] = str(exc)
+        return out
+
+    def load_profilometer_scene(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        cfg = self._fiducial_config
+        if payload.get("demo"):
+            demo_scan = profilometer_seams.build_demo_profilometer_scan(
+                warp_z_mm=float(payload.get("warp_z_mm", 2.0))
+            )
+            pts = demo_scan["points_xyz"]
+            title = demo_scan["title"]
+        elif payload.get("points_xyz") is not None:
+            pts = np.asarray(payload["points_xyz"], dtype=np.float64)
+            title = str(payload.get("title") or "Perfilômetro Laser 3D")
+        elif payload.get("file_b64"):
+            b64 = str(payload["file_b64"])
+            if "," in b64 and b64.startswith("data:"):
+                b64 = b64.split(",", 1)[1]
+            import base64 as _b64
+
+            raw_bytes = _b64.b64decode(b64)
+            filename = str(payload.get("filename") or "scan.csv")
+            pts = profilometer_seams.parse_profilometer_file(raw_bytes, filename=filename)
+            title = filename
+        else:
+            raise ValueError("Informe 'demo: true', 'file_b64' ou 'points_xyz'.")
+
+        res = profilometer_seams.detect_profilometer_seams(
+            pts,
+            min_depth_mm=float(payload.get("min_depth_mm", 0.6)),
+            min_length_mm=float(payload.get("min_length_mm", 15.0)),
+            num_points=int(payload.get("num_points", 60)),
+            marker_size_mm=float(payload.get("aruco_size_mm", cfg.get("marker_size_mm", 50.0))),
+            origin_anchor=str(payload.get("origin_anchor", cfg.get("origin_anchor", "c0"))),
+            title=title,
+        )
+        scene_id = secrets.token_hex(4)
+        web_scene = {"id": scene_id, **res["scene"]}
+        seams = res["candidate_seams"]
+        with self._scene_lock:
+            self._active_scene = {
+                "id": scene_id,
+                "source": "profilometer_3d",
+                "web_scene": web_scene,
+                "candidate_seams": seams,
+            }
+        self.audit("scene_profilometer_loaded", title=title, seams=len(seams))
         return {"ok": True, "scene": web_scene, "candidate_seams": seams}
 
     @staticmethod
@@ -1480,6 +1752,9 @@ def make_http_server(controller: BridgeController, host: str, port: int) -> Thre
                 if path == "/planes":
                     self._send_json(200, controller.list_planes())
                     return
+                if path == "/fiducial/config":
+                    self._send_json(200, controller.get_fiducial_config())
+                    return
                 if path == "/scene/demos":
                     self._send_json(200, controller.list_scene_demos())
                     return
@@ -1503,7 +1778,7 @@ def make_http_server(controller: BridgeController, host: str, port: int) -> Thre
             if not self._check_auth():
                 return
             try:
-                max_len = _MAX_UPLOAD_BYTES if path in ("/scene/cad", "/scene/vision") else _MAX_BODY_BYTES
+                max_len = _MAX_UPLOAD_BYTES if path in ("/scene/cad", "/scene/vision", "/scene/profilometer") else _MAX_BODY_BYTES
                 body = self._read_json(max_bytes=max_len)
                 if path == "/arm":
                     res = controller.set_armed(
@@ -1564,11 +1839,20 @@ def make_http_server(controller: BridgeController, host: str, port: int) -> Thre
                 if path == "/planes/extract":
                     self._send_json(200, controller.extract_plane_by_name(str(body.get("name") or "")))
                     return
+                if path == "/fiducial/config":
+                    self._send_json(200, controller.update_fiducial_config(body))
+                    return
+                if path == "/fiducial/sync-plane":
+                    self._send_json(200, controller.sync_plane_from_fiducial(body))
+                    return
                 if path == "/scene/cad":
                     self._send_json(200, controller.load_cad_scene(body))
                     return
                 if path == "/scene/vision":
                     self._send_json(200, controller.load_vision_scene(body))
+                    return
+                if path == "/scene/profilometer":
+                    self._send_json(200, controller.load_profilometer_scene(body))
                     return
                 if path == "/scene/redetect":
                     self._send_json(200, controller.redetect_scene_seams(body))

@@ -1,6 +1,8 @@
 # Local configuration containing auth token (never commit)
 bridge_settings.json
 config.json
+planes.json
+fiducial_config.json
 *.bak*
 
 # Runtime logs and caches

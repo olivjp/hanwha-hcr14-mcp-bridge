@@ -291,12 +291,14 @@
     telemetryMetric: "temp",
     kin: { track: null, rig: null, liveQ: null, modelErr: null },
     leftTab: "seq",        // "cam" | "seq"
-    camSource: "cad",      // "cad" | "vision"
+    camSource: "cad",      // "cad" | "vision" | "profilometer"
     showCandidates: true,
     showTravel: false,
     dismissedSeamIds: new Set(),
-    scene: null,           // { id, source, title, parts, partState, bounds, transform, candidateSeams, image_data_url, plate_bounds_local, calibration }
+    scene: null,           // { id, source, title, parts, partState, bounds, transform, candidateSeams, image_data_url, plate_bounds_local, calibration, fiducial }
     lastVisionImgB64: null,
+    fiducialConfig: null,
+    lastFiducialDelta: null,
   };
 
   function normalizeRecipe(r) {
@@ -1862,9 +1864,11 @@
       b.classList.toggle("active", on);
       b.setAttribute("aria-selected", String(on));
     });
-    ["frame", "tool", "speed", "bridge", "json"].forEach((k) => {
-      $(`cfg-pane-${k}`).hidden = k !== tab;
+    ["frame", "sensor", "tool", "speed", "bridge", "json"].forEach((k) => {
+      const pane = $(`cfg-pane-${k}`);
+      if (pane) pane.hidden = k !== tab;
     });
+    if (tab === "sensor") syncFiducialForm();
     if (tab === "json") syncJsonEditorIfOpen(true);
   }
 
@@ -1975,6 +1979,100 @@
       state.savedPlanes = [];
     }
     renderPlaneSelect();
+  }
+
+  function syncFiducialForm() {
+    const c = state.fiducialConfig;
+    if (!c) return;
+    if ($("fid-mount-mode")) $("fid-mount-mode").value = c.mount_mode || "eye_in_hand";
+    if ($("fid-dict")) $("fid-dict").value = c.dictionary || "DICT_4X4_50";
+    if ($("fid-anchor")) $("fid-anchor").value = c.origin_anchor || "c0";
+    if ($("fid-id")) $("fid-id").value = String(c.marker_id ?? 0);
+    if ($("fid-size")) $("fid-size").value = String(c.marker_size_mm ?? 50);
+    if ($("fid-planar-lock")) $("fid-planar-lock").checked = c.planar_lock !== false;
+    if ($("fid-lock-z")) $("fid-lock-z").checked = c.lock_z !== false;
+    if ($("fid-table-z")) $("fid-table-z").value = String(c.table_z_mm ?? -13.7);
+    if ($("fid-max-shift")) $("fid-max-shift").value = String(c.max_shift_mm ?? 250);
+    const sp = c.sensor_pose || {};
+    if ($("fid-sx")) $("fid-sx").value = String(sp.x ?? -100);
+    if ($("fid-sy")) $("fid-sy").value = String(sp.y ?? 0);
+    if ($("fid-sz")) $("fid-sz").value = String(sp.z ?? -62);
+    if ($("fid-srx")) $("fid-srx").value = String(sp.rx ?? 0);
+    if ($("fid-sry")) $("fid-sry").value = String(sp.ry ?? 0);
+    if ($("fid-srz")) $("fid-srz").value = String(sp.rz ?? 0);
+    if ($("vis-aruco-mm") && c.marker_size_mm) $("vis-aruco-mm").value = String(c.marker_size_mm);
+    if ($("vis-origin-anchor") && c.origin_anchor) $("vis-origin-anchor").value = c.origin_anchor;
+  }
+
+  async function loadFiducialConfig() {
+    try {
+      const res = await api("GET", "/fiducial/config");
+      state.fiducialConfig = res.config || null;
+      syncFiducialForm();
+    } catch {
+      state.fiducialConfig = null;
+    }
+  }
+
+  async function saveFiducialConfig() {
+    try {
+      const payload = {
+        mount_mode: $("fid-mount-mode")?.value || "eye_in_hand",
+        dictionary: $("fid-dict")?.value || "DICT_4X4_50",
+        origin_anchor: $("fid-anchor")?.value || "c0",
+        marker_id: parseInt($("fid-id")?.value || "0", 10) || 0,
+        marker_size_mm: parseFloat($("fid-size")?.value || "50") || 50,
+        planar_lock: !!$("fid-planar-lock")?.checked,
+        lock_z: !!$("fid-lock-z")?.checked,
+        table_z_mm: parseFloat($("fid-table-z")?.value || "-13.7"),
+        max_shift_mm: parseFloat($("fid-max-shift")?.value || "250") || 250,
+        sensor_pose: {
+          x: parseFloat($("fid-sx")?.value || "0") || 0,
+          y: parseFloat($("fid-sy")?.value || "0") || 0,
+          z: parseFloat($("fid-sz")?.value || "0") || 0,
+          rx: parseFloat($("fid-srx")?.value || "0") || 0,
+          ry: parseFloat($("fid-sry")?.value || "0") || 0,
+          rz: parseFloat($("fid-srz")?.value || "0") || 0,
+        },
+      };
+      const res = await api("POST", "/fiducial/config", payload);
+      state.fiducialConfig = res.config;
+      syncFiducialForm();
+      if ($("fid-cfg-status")) $("fid-cfg-status").textContent = "Calibração do sensor salva.";
+      toast("Calibração do sensor salva.");
+    } catch (err) {
+      if ($("fid-cfg-status")) $("fid-cfg-status").textContent = err.message;
+      toast(err.message, true);
+    }
+  }
+
+  async function syncPlaneFromFiducial(opts = {}) {
+    try {
+      const res = await api("POST", "/fiducial/sync-plane", opts);
+      await loadSavedPlanes();
+      if (res.plane) {
+        applyPlaneObject(res.plane);
+      }
+      state.lastFiducialDelta = res.delta || null;
+      const d = res.delta;
+      const deltaTxt = d
+        ? `Plano "${res.plane.name}" sincronizado · ΔX ${fmt(d.dx, 1)}, ΔY ${fmt(d.dy, 1)} mm, ΔRz ${fmt(d.drz, 1)}°`
+        : `Plano "${res.plane?.name || "ArUco"}" sincronizado (${res.mount_mode})`;
+      if ($("fiducial-delta-lbl")) {
+        $("fiducial-delta-lbl").textContent = deltaTxt;
+        $("fiducial-delta-lbl").hidden = false;
+      }
+      if ($("fid-cfg-status")) $("fid-cfg-status").textContent = deltaTxt;
+      toast(deltaTxt);
+      return res;
+    } catch (err) {
+      if ($("fiducial-delta-lbl")) {
+        $("fiducial-delta-lbl").textContent = err.message;
+        $("fiducial-delta-lbl").hidden = false;
+      }
+      toast(err.message, true, 5000);
+      return null;
+    }
   }
 
   function applyPlaneObject(p) {
@@ -2133,6 +2231,13 @@
         toast(`Plano “${res.plane.name}” salvo e ativado.`);
       } catch (err) { toast(err.message, true); }
     });
+
+    if ($("btn-fid-save")) $("btn-fid-save").addEventListener("click", saveFiducialConfig);
+    if ($("btn-fid-sim-shift")) {
+      $("btn-fid-sim-shift").addEventListener("click", () => {
+        syncPlaneFromFiducial({ simulate_table_shift: { dx: 35, dy: -15, dz: 0, drz: 4 } });
+      });
+    }
 
     for (const [id, k] of Object.entries(FRAME_BIND)) {
       $(id).addEventListener("input", () => {
@@ -2422,142 +2527,74 @@
     if (!f.rotate_tcp_with_frame || f.mode === "base") return Rtcp;
     return KIN.m3mul(frameJS().R, Rtcp);
   }
-  function objectExtentPointsLocal(o, fr) {
-    if (!o) return [];
-    const z = +(o.z_offset_mm || 0);
-    const pts = [];
-    const addPt = (x, y, zz = z) => {
-      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(zz)) pts.push([x, y, zz]);
-    };
-    switch (o.type) {
-      case "circle":
-      case "arc": {
-        const cx = +o.cx || 0, cy = +o.cy || 0, r = Math.abs(+o.radius || 0);
-        addPt(cx - r, cy); addPt(cx + r, cy); addPt(cx, cy - r); addPt(cx, cy + r);
-        break;
-      }
-      case "spiral": {
-        const cx = +o.cx || 0, cy = +o.cy || 0, r = Math.max(Math.abs(+o.r_start || 0), Math.abs(+o.r_end || 0));
-        addPt(cx - r, cy); addPt(cx + r, cy); addPt(cx, cy - r); addPt(cx, cy + r);
-        break;
-      }
-      case "ellipse": {
-        const cx = +o.cx || 0, cy = +o.cy || 0, rx = Math.abs(+o.rx || 0), ry = Math.abs(+o.ry || 0), a = +o.angle_deg || 0;
-        for (const [ux, uy] of [[-rx, 0], [rx, 0], [0, -ry], [0, ry]]) {
-          const [rxp, ryp] = rot(ux, uy, a);
-          addPt(cx + rxp, cy + ryp);
-        }
-        break;
-      }
-      case "rectangle": {
-        const cx = +o.cx || 0, cy = +o.cy || 0, hw = Math.abs(+o.width || 0) / 2, hh = Math.abs(+o.height || 0) / 2, a = +o.angle_deg || 0;
-        for (const [ux, uy] of [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]]) {
-          const [rxp, ryp] = rot(ux, uy, a);
-          addPt(cx + rxp, cy + ryp);
-        }
-        break;
-      }
-      case "line":
-        addPt(+o.x1 || 0, +o.y1 || 0);
-        addPt(+o.x2 || 0, +o.y2 || 0);
-        break;
-      case "sine_wave": {
-        const x0 = +o.x0 || 0, y0 = +o.y0 || 0, len = +o.length || 0, amp = Math.abs(+o.amplitude || 0), a = +o.angle_deg || 0;
-        for (const [ux, uy] of [[0, -amp], [0, amp], [len, -amp], [len, amp]]) {
-          const [rxp, ryp] = rot(ux, uy, a);
-          addPt(x0 + rxp, y0 + ryp);
-        }
-        break;
-      }
-      case "zigzag": {
-        const x0 = +o.x0 || 0, y0 = +o.y0 || 0, w = +o.width || 0, h = +o.height || 0, a = +o.angle_deg || 0;
-        for (const [ux, uy] of [[0, 0], [w, 0], [w, h], [0, h]]) {
-          const [rxp, ryp] = rot(ux, uy, a);
-          addPt(x0 + rxp, y0 + ryp);
-        }
-        break;
-      }
-      case "polyline_spline":
-        for (const p of o.points || []) if (Array.isArray(p) && p.length >= 2) addPt(+p[0] || 0, +p[1] || 0);
-        break;
-      case "seam_3d":
-        for (const p of o.points || []) if (Array.isArray(p) && p.length >= 2) addPt(+p[0] || 0, +p[1] || 0, +p[2] || 0);
-        break;
-      case "move_pose":
-        if (o.pose) {
-          if (o.in_base) {
-            const l = fr.toLocal([+o.pose.x || 0, +o.pose.y || 0, +o.pose.z || 0]);
-            addPt(l[0], l[1], l[2]);
-          } else {
-            addPt(+o.pose.x || 0, +o.pose.y || 0, +o.pose.z || 0);
-          }
-        }
-        break;
-      default:
-        break;
-    }
-    return pts;
+  // Escala fixa canônica da célula HCR-14 + Bancada de Selagem (710 × 1580 mm CAD -> 511,2 × 1137,6 mm em cena).
+  // Garante que robô, pedestal e bancada mantenham tamanho e proporções invariantes entre Trajeto, CAD, Câmera e Perfilômetro.
+  const CELL_FIXED_SCALE = 0.72;
+  // Deslocamento do centro da bancada em relação ao canto fiducial ArUco C0=(0,0,0) no frame {M}:
+  // ancora C0 no canto superior-esquerdo da área útil do tampo (+X na profundidade, -Y ao longo do comprimento),
+  // mantendo as placas metálicas e fendas (X > 0, Y < 0) centradas na mesa.
+  const FIDUCIAL_CORNER_OFFSET = { fwd: 185, side: -435 };
+
+  function isFiducialCornerScene() {
+    const fid = state.scene?.fiducial;
+    if (!fid || !fid.detected) return false;
+    return String(fid.origin_mode || "fiducial").toLowerCase() !== "image_center";
   }
+
+  function fiducialBenchOffset(fid) {
+    const anc = String(fid?.origin_anchor || "c0").toLowerCase() === "center"
+      ? 0.5 * (Number(fid?.marker_size_mm) || 50)
+      : 0;
+    return { fwd: FIDUCIAL_CORNER_OFFSET.fwd - anc, side: FIDUCIAL_CORNER_OFFSET.side + anc };
+  }
+
   function computeRig() {
     const real = kinModel();
     const fr = frameJS();
     const origin = fr.toBase(0, 0, 0);
-    let maxR = 0;
-    const loop = state.recipe?.loop || {};
-    const loopCnt = Math.max(1, Math.min(100, Math.round(+loop.count || 1)));
-    const loopIdxs = loopCnt > 1 ? [0, loopCnt - 1] : [0];
-    const ldx = +loop.dx || 0, ldy = +loop.dy || 0, ldz = +loop.dz || 0;
-
-    if (state.scene && state.scene.bounds) {
-      const b = state.scene.bounds;
-      for (const x of [b.min[0], b.max[0]]) for (const y of [b.min[1], b.max[1]]) for (const z of [b.min[2], b.max[2]]) {
-        const pb = fr.toBase(x, y, z);
-        const d = Math.hypot(pb[0] - origin[0], pb[1] - origin[1]);
-        if (d > maxR) maxR = d;
-      }
-    }
-
-    // Ancora na origem do plano de trabalho e considera TODAS as etapas da receita
-    // (independente de o.enabled) para que ocultar formas no olhinho nunca teleporte o robô.
-    for (const o of state.recipe?.objects || []) {
-      const basePts = objectExtentPointsLocal(o, fr);
-      if (!basePts.length) continue;
-      const rep = o.repeat || {};
-      const repCnt = Math.max(1, Math.min(100, Math.round(+rep.count || 1)));
-      const rdx = +rep.dx || 0, rdy = +rep.dy || 0, rdz = +rep.dz || 0, rrot = +rep.rot_deg || 0;
-      const repIdxs = rrot ? Array.from({ length: repCnt }, (_, k) => k) : (repCnt > 1 ? [0, repCnt - 1] : [0]);
-      for (const li of loopIdxs) {
-        for (const ri of repIdxs) {
-          const ang = rrot * ri;
-          for (const [px, py, pz] of basePts) {
-            const [rxp, ryp] = ang ? rot(px, py, ang) : [px, py];
-            const pb = fr.toBase(rxp + rdx * ri + ldx * li, ryp + rdy * ri + ldy * li, pz + rdz * ri + ldz * li);
-            const d = Math.hypot(pb[0] - origin[0], pb[1] - origin[1]);
-            if (d > maxR) maxR = d;
-          }
-        }
-      }
-    }
-
-    const reach = Math.min(1425, Math.max(420, maxR / 0.3));
-    const S = Math.min(1, reach / 1425);
+    const S = CELL_FIXED_SCALE;
+    const reach = 1425 * S;
     // Respeita real.tool para que editar #f-tool reflita no desenho e no diagnóstico
     const model = { d1: real.d1 * S, a2: real.a2 * S, a3: real.a3 * S, d4: real.d4 * S, d5: real.d5 * S, d6: real.d6 * S, tool: Math.max(60, real.tool) * S };
-    let dx = -origin[0], dy = -origin[1];
-    const L = Math.hypot(dx, dy);
-    if (L < 1) { dx = -1; dy = 0; } else { dx /= L; dy /= L; }
-    const B = [origin[0] + dx * 0.55 * reach, origin[1] + dy * 0.55 * reach, origin[2]];
+
+    let benchCenter = origin;
+    let dx, dy;
+    if (isFiducialCornerScene()) {
+      const fx = fr.mode === "base" ? 1 : fr.R[0][0];
+      const fy = fr.mode === "base" ? 0 : fr.R[1][0];
+      const fl = Math.hypot(fx, fy) || 1;
+      const fwd = [fx / fl, fy / fl];
+      const side = [-fwd[1], fwd[0]];
+      const off = fiducialBenchOffset(state.scene.fiducial);
+      benchCenter = [
+        origin[0] + fwd[0] * off.fwd + side[0] * off.side,
+        origin[1] + fwd[1] * off.fwd + side[1] * off.side,
+        origin[2],
+      ];
+      dx = -fwd[0];
+      dy = -fwd[1];
+    } else {
+      dx = -origin[0];
+      dy = -origin[1];
+      const L = Math.hypot(dx, dy);
+      if (L < 1) { dx = -1; dy = 0; } else { dx /= L; dy /= L; }
+    }
+    const B = [benchCenter[0] + dx * 0.55 * reach, benchCenter[1] + dy * 0.55 * reach, benchCenter[2]];
     const seed = KIN.SEED_DEG.map((v) => (v * Math.PI) / 180);
     seed[0] = Math.atan2(-dy, -dx) + (8 * Math.PI) / 180;
-    return { S, B, model, reach, seed };
+    return { S, B, model, reach, seed, benchCenter };
   }
   function sameRig(a, b) {
     if (!a || !b) return false;
+    const ac = a.benchCenter || a.B, bc = b.benchCenter || b.B;
     return Math.abs(a.S - b.S) < 1e-9
       && Math.abs(a.model.tool - b.model.tool) < 1e-9
       && Math.abs(a.B[0] - b.B[0]) < 1e-6
       && Math.abs(a.B[1] - b.B[1]) < 1e-6
-      && Math.abs(a.B[2] - b.B[2]) < 1e-6;
+      && Math.abs(a.B[2] - b.B[2]) < 1e-6
+      && Math.abs(ac[0] - bc[0]) < 1e-6
+      && Math.abs(ac[1] - bc[1]) < 1e-6
+      && Math.abs(ac[2] - bc[2]) < 1e-6;
   }
   function visRig() {
     if (!state.kin.rig) state.kin.rig = computeRig();
@@ -2615,6 +2652,7 @@
     redHead: [210, 34, 38], redDark: [158, 22, 26],
     makita: [0, 138, 148], makitaDark: [0, 96, 104], rubber: [38, 41, 46],
     clear: [224, 231, 238], tube: [164, 172, 180], nozzle: [240, 244, 248],
+    camBody: [42, 46, 54], camBezel: [26, 30, 36], camLens: [22, 25, 30], camGlass: [16, 56, 88], camAccent: [0, 122, 184],
   };
   const ghostCanvas = document.createElement("canvas");
   const trigCache = new Map();
@@ -2695,37 +2733,6 @@
     ];
     for (const [pts, n, c] of faces) _pushOrientedPoly(out, pts, n, c, gloss, alpha);
   }
-  function prismTriPolys(out, origin, ux, uy, uz, xBase, xTip, y0, y1, zTop, zBot, color, opts = {}) {
-    // Prisma triangular (suporte/nervura frontal do Efetuador N2) com normais sempre apontando para fora
-    const [ya, yb] = y0 <= y1 ? [y0, y1] : [y1, y0];
-    const [zt, zb] = zTop <= zBot ? [zTop, zBot] : [zBot, zTop];
-    const pt = (x, y, z) => [
-      origin[0] + ux[0] * x + uy[0] * y + uz[0] * z,
-      origin[1] + ux[1] * x + uy[1] * y + uz[1] * z,
-      origin[2] + ux[2] * x + uy[2] * y + uz[2] * z,
-    ];
-    const a0 = pt(xBase, ya, zt), b0 = pt(xBase, ya, zb), c0 = pt(xTip, ya, zb);
-    const a1 = pt(xBase, yb, zt), b1 = pt(xBase, yb, zb), c1 = pt(xTip, yb, zb);
-    const center = pt((xBase + xBase + xTip) / 3, (ya + yb) / 2, (zt + zb + zb) / 3);
-    const gloss = opts.gloss ?? 0.35, alpha = opts.alpha ?? 1;
-    const rawFaces = [
-      [[a0, b0, c0], color],
-      [[a1, c1, b1], color],
-      [[a0, b0, b1, a1], color],
-      [[b0, c0, c1, b1], shade(color, 0.88)],
-      [[a0, a1, c1, c0], shade(color, 0.94)],
-    ];
-    for (const [pts, c] of rawFaces) {
-      let n = norm(cross(sub(pts[1], pts[0]), sub(pts[2], pts[0])));
-      const fc = [
-        pts.reduce((s, p) => s + p[0], 0) / pts.length,
-        pts.reduce((s, p) => s + p[1], 0) / pts.length,
-        pts.reduce((s, p) => s + p[2], 0) / pts.length,
-      ];
-      if (dot(n, sub(fc, center)) < 0) n = mul(n, -1);
-      _pushOrientedPoly(out, pts, n, c, gloss, alpha);
-    }
-  }
   function jointHousing(out, center, axis, from, to, r, color, ringColor) {
     const a = norm(axis);
     const p0 = add(center, mul(a, from)), p1 = add(center, mul(a, to));
@@ -2798,27 +2805,48 @@
     const tubeEnd = Math.max(68 * u, L - nzLen);
     const tubeStart = Math.min(54 * u, tubeEnd * 0.25);
 
-    // 1. Cabecote Vermelho — Efetuador N1 (tambor/flange superior acoplado ao J6)
-    cylinderPolys(P, pt(0, 0, 0), pt(0, 0, 8 * u), 34 * u, 34 * u, C.ring, { gloss: 0.3, seg: 16 });
-    cylinderPolys(P, pt(0, 0, 8 * u), pt(0, 0, 62 * u), 44 * u, 42 * u, C.redHead, { gloss: 0.55, capColor: C.redDark, seg: 18 });
-    // Pescoço vermelho de ligacao do Efetuador N1 ao bloco vertical Efetuador N2
-    boxPolys(P, O[6], x6, y6, z6, -46 * u, 28 * u, -24 * u, 24 * u, 34 * u, 74 * u, C.redHead, { gloss: 0.45, capColor: C.redDark });
+    // 1. Cabecote Vermelho — Efetuador N1 (Efetuador_n1.STL: tambor J6 + placa de ligacao 100 x 115 mm)
+    cylinderPolys(P, pt(0, 0, 0), pt(0, 0, 8 * u), 36 * u, 36 * u, C.ring, { gloss: 0.3, seg: 16 });
+    cylinderPolys(P, pt(0, 0, 8 * u), pt(0, 0, 62 * u), 45 * u, 44 * u, C.redHead, { gloss: 0.55, capColor: C.redDark, seg: 18 });
+    // Corpo lateral de N1 conectando o flange J6 ao bloco N2 (x6=-60..-25, y6=-50..50, z6=0..115)
+    boxPolys(P, O[6], x6, y6, z6, -60 * u, 28 * u, -42 * u, 42 * u, 8 * u, 74 * u, C.redHead, { gloss: 0.45, capColor: C.redDark });
+    boxPolys(P, O[6], x6, y6, z6, -60 * u, -25 * u, -50 * u, 50 * u, 60 * u, 115 * u, C.redHead, { gloss: 0.48, capColor: C.redDark });
 
-    // 2. Cabecote Vermelho — Efetuador N2 (bloco principal + chapa de aluminio + nervura triangular frontal)
-    const n2End = Math.min(tubeEnd - 12 * u, 238 * u);
-    boxPolys(P, O[6], x6, y6, z6, -54 * u, -20 * u, -28 * u, 28 * u, 54 * u, n2End, C.redHead, { gloss: 0.48, capColor: C.redDark });
-    // Chapa de reforco de aluminio (Item 1) entre Efetuador N2 e tubo da pistola
-    boxPolys(P, O[6], x6, y6, z6, -24 * u, -19 * u, -22 * u, 22 * u, 58 * u, n2End - 4 * u, C.steel, { gloss: 0.8 });
-    // Suporte triangular / nervura frontal do Efetuador N2 (Item 3, apoio de sensor/reforco)
-    prismTriPolys(P, O[6], x6, y6, z6, -54 * u, -112 * u, -7 * u, 7 * u, n2End - 82 * u, n2End - 6 * u, C.redHead, { gloss: 0.42 });
-    boxPolys(P, O[6], x6, y6, z6, -118 * u, -52 * u, -24 * u, 24 * u, n2End - 10 * u, n2End, C.redDark, { gloss: 0.45 });
+    // 2. Efetuador N2 modificado sem nervura (efetuador_stl_(2)_(3).STL: coluna 100 x 193 mm com furos da camera em x6=-65)
+    const n2Start = Math.min(115 * u, tubeEnd * 0.45);
+    const n2End = Math.min(tubeEnd - 15 * u, 308 * u);
+    boxPolys(P, O[6], x6, y6, z6, -65 * u, -30 * u, -50 * u, 50 * u, n2Start, n2End, C.redHead, { gloss: 0.48, capColor: C.redDark });
+    // Chapa de reforco de aluminio interna (3.2 mm) visivel na ranhura de acoplamento N1-N2
+    boxPolys(P, O[6], x6, y6, z6, -46.6 * u, -43.4 * u, -50.6 * u, 50.6 * u, 72 * u, n2End - 10 * u, C.steel, { gloss: 0.8 });
 
-    // 3. Duas Abracadeiras Bipartidas (Fixador da Pistola — Item 5) prendendo o tubo da bisnaga
-    const clampZ1 = tubeStart + 0.28 * (tubeEnd - tubeStart);
-    const clampZ2 = tubeStart + 0.72 * (tubeEnd - tubeStart);
+    // 3. Camera Industrial Baumer VAX-32C.I.NVN (70 x 70 x 120.4 mm) montada nos furos frontais de N2 (no lugar da nervura)
+    const camEnd = Math.min(tubeEnd + 1 * u, 324.4 * u);
+    const camStart = Math.max(n2Start - 10 * u, camEnd - 120.4 * u);
+    const camHoles = [camEnd - 22.3 * u, camEnd - 86.3 * u];
+    for (const zh of camHoles) {
+      for (const yh of [-13 * u, 13 * u]) {
+        cylinderPolys(P, pt(-67 * u, yh, zh), pt(-63 * u, yh, zh), 2.8 * u, 2.8 * u, C.steel, { gloss: 0.75, seg: 8 });
+      }
+    }
+    // Corpo aluminio anodizado escuro (70 x 70 x 120.4 mm, centro optico em x6=-100*u, y6=0)
+    boxPolys(P, O[6], x6, y6, z6, -135 * u, -65 * u, -35 * u, 35 * u, camStart, camEnd, C.camBody, { gloss: 0.42, capColor: C.camBezel });
+    boxPolys(P, O[6], x6, y6, z6, -133 * u, -67 * u, -33 * u, 33 * u, camEnd, camEnd + 3 * u, C.camBezel, { gloss: 0.35 });
+    // Faixa de identificacao azul Baumer no frontal do corpo
+    boxPolys(P, O[6], x6, y6, z6, -135.6 * u, -64.4 * u, -35.6 * u, 35.6 * u, camEnd - 14 * u, camEnd - 7 * u, C.camAccent, { gloss: 0.5 });
+    // Lente C-mount apontando em +Z6 na direcao da peca (Ø40 -> Ø38 mm, protrusao ~42 mm)
+    const lensEnd = Math.min(L - 36 * u, camEnd + 42 * u);
+    cylinderPolys(P, pt(-100 * u, 0, camEnd + 3 * u), pt(-100 * u, 0, camEnd + 22 * u), 20 * u, 19.5 * u, C.camLens, { gloss: 0.45, capColor: C.camBezel, seg: 16 });
+    cylinderPolys(P, pt(-100 * u, 0, camEnd + 22 * u), pt(-100 * u, 0, lensEnd), 19 * u, 18.5 * u, C.camBezel, { gloss: 0.38, capColor: C.camGlass, seg: 16 });
+    // Conectores industriais M12 traseiros
+    cylinderPolys(P, pt(-100 * u, 16 * u, camStart - 16 * u), pt(-100 * u, 16 * u, camStart), 7.5 * u, 7.5 * u, C.steelDark, { gloss: 0.7, seg: 10 });
+    cylinderPolys(P, pt(-100 * u, -16 * u, camStart - 13 * u), pt(-100 * u, -16 * u, camStart), 6.5 * u, 6.5 * u, C.steel, { gloss: 0.75, seg: 10 });
+
+    // 4. Duas Abracadeiras / Berços de N2 (y6=-50..50, x6=-30..0) prendendo o tubo da pistola
+    const clampZ1 = n2Start + 18 * u;
+    const clampZ2 = n2End - 15 * u;
     for (const cz of [clampZ1, clampZ2]) {
-      cylinderPolys(P, pt(0, 0, cz - 11 * u), pt(0, 0, cz + 11 * u), 31 * u, 31 * u, C.redDark, { gloss: 0.42, seg: 16 });
-      boxPolys(P, O[6], x6, y6, z6, -26 * u, 20 * u, -32 * u, 32 * u, cz - 9 * u, cz + 9 * u, C.redHead, { gloss: 0.4 });
+      cylinderPolys(P, pt(0, 0, cz - 12 * u), pt(0, 0, cz + 12 * u), 29 * u, 29 * u, C.redDark, { gloss: 0.42, seg: 16 });
+      boxPolys(P, O[6], x6, y6, z6, -30 * u, 4 * u, -50 * u, 50 * u, cz - 14 * u, cz + 14 * u, C.redHead, { gloss: 0.42 });
     }
 
     // 4. Tubo Porta-Cartucho + Bisnaga Tekbond + Porca Frontal + Bico Conico no TCP exato
@@ -2851,26 +2879,14 @@
 
   function cellFrameBasis() {
     const R = visRig();
-    const fr = frameJS();
-    const origin = fr.toBase(0, 0, 0);
+    const origin = R.benchCenter || frameJS().toBase(0, 0, 0);
     const dx = origin[0] - R.B[0], dy = origin[1] - R.B[1];
     const len = Math.hypot(dx, dy);
     const fwd = len > 1e-3 ? [dx / len, dy / len, 0] : [1, 0, 0];
     const side = [-fwd[1], fwd[0], 0];
     const up = [0, 0, 1];
     const k = R.S;
-    // Garante que o tampo da bancada acomode todo o trajeto mantendo a proporcao CAD 1580 x 710 mm sem colidir com o pedestal
-    let maxFwd = 0, maxSide = 0;
-    for (const s of state.compiled?.segments || []) {
-      for (const p of s.points_base) {
-        const vx = p[0] - origin[0], vy = p[1] - origin[1];
-        maxFwd = Math.max(maxFwd, Math.abs(vx * fwd[0] + vy * fwd[1]));
-        maxSide = Math.max(maxSide, Math.abs(vx * side[0] + vy * side[1]));
-      }
-    }
-    const maxScaleNoClip = Math.max(k, (len - 210 * k) / 355);
-    const needScale = Math.max(k, (maxFwd + 32) / 355, (maxSide + 32) / 790);
-    const bk = Math.min(maxScaleNoClip, Math.min(1.42 * k, needScale));
+    const bk = R.S;
     return { R, origin, fwd, side, up, k, bk, halfD: 355 * bk, halfW: 790 * bk };
   }
 
@@ -3268,8 +3284,9 @@
       axis([0, major, 0], "#15803d", "Y");
       axis([0, 0, major * 0.8], "#0369a1", "Z");
 
-      // Rótulo compacto "Origem" deslocado no quadrante oposto aos eixos X/Y
-      if (so && !hasWebGLScene) {
+      // Rótulo compacto "Origem" ou "ArUco (0,0,0)" deslocado no quadrante oposto aos eixos X/Y
+      const fidDetected = !!(state.scene && state.scene.fiducial && state.scene.fiducial.detected);
+      if (so && (!hasWebGLScene || fidDetected)) {
         let ox = -1, oy = 1;
         if (sx && sy) {
           const vx = (sx[0] - so[0]) + (sy[0] - so[0]);
@@ -3278,9 +3295,17 @@
           ox = -vx / vl;
           oy = -vy / vl;
         }
-        const lx = so[0] + ox * 14 - (ox < 0 ? 48 : 0);
+        const labelTxt = fidDetected ? "ArUco (0,0,0)" : "Origem";
+        const lx = so[0] + ox * 14 - (ox < 0 ? (fidDetected ? 84 : 48) : 0);
         const ly = so[1] + oy * 16 + (Math.abs(oy) < 0.25 ? 14 : 0);
-        drawPillLabel(lx, ly, "Origem", { bg: "rgba(240,244,248,0.88)", border: "#cbd5e1", fg: "#475569" });
+        drawPillLabel(
+          lx,
+          ly,
+          labelTxt,
+          fidDetected
+            ? { bg: "rgba(255,247,237,0.94)", border: "#fdba74", fg: "#9a3412" }
+            : { bg: "rgba(240,244,248,0.88)", border: "#cbd5e1", fg: "#475569" }
+        );
       }
     }
 
@@ -4899,10 +4924,10 @@
   }
 
   function setCamSource(src) {
-    state.camSource = src === "vision" ? "vision" : "cad";
-    const isVis = state.camSource === "vision";
-    $("cam-cad-box").hidden = isVis;
-    $("cam-vis-box").hidden = !isVis;
+    state.camSource = ["vision", "profilometer"].includes(src) ? src : "cad";
+    if ($("cam-cad-box")) $("cam-cad-box").hidden = state.camSource !== "cad";
+    if ($("cam-vis-box")) $("cam-vis-box").hidden = state.camSource !== "vision";
+    if ($("cam-prof-box")) $("cam-prof-box").hidden = state.camSource !== "profilometer";
     $("cam-source-seg").querySelectorAll("button").forEach((b) => {
       const active = b.dataset.src === state.camSource;
       b.classList.toggle("active", active);
@@ -5078,17 +5103,26 @@
     } catch (err) { toast(err.message, true); }
   }
 
-  async function loadVisionDemo() {
+  function visionOptsPayload() {
+    return {
+      aruco_size_mm: parseFloat($("vis-aruco-mm")?.value || "50") || 50,
+      fallback_width_mm: parseFloat($("vis-width-mm")?.value || "300") || 300,
+      threshold_c: parseFloat($("vis-thresh-c")?.value || "8") || 8,
+      origin_mode: $("vis-origin-mode")?.value || "fiducial",
+      origin_anchor: $("vis-origin-anchor")?.value || "c0",
+    };
+  }
+
+  async function loadVisionDemo(demoMode = true) {
     try {
       state.lastVisionImgB64 = null;
+      state.lastFiducialDelta = null;
       const res = await api("POST", "/scene/vision", {
-        demo: true,
-        aruco_size_mm: parseFloat($("vis-aruco-mm")?.value || "50") || 50,
-        fallback_width_mm: parseFloat($("vis-width-mm")?.value || "300") || 300,
-        threshold_c: parseFloat($("vis-thresh-c")?.value || "8") || 8,
+        demo: demoMode,
+        ...visionOptsPayload(),
       });
       applySceneResponse(res, { resetPreviousSeams: true });
-      toast(`Visão: ${res.candidate_seams.length} fendas detectadas (${res.scene.calibration}).`);
+      toast(`Visão: ${res.candidate_seams.length} fenda(s) (${res.scene.calibration}).`);
     } catch (err) { toast(err.message, true, 5000); }
   }
 
@@ -5098,14 +5132,37 @@
       const buf = await file.arrayBuffer();
       const b64 = arrayBufferToB64(buf);
       state.lastVisionImgB64 = b64;
+      state.lastFiducialDelta = null;
       const res = await api("POST", "/scene/vision", {
         image_b64: b64,
-        aruco_size_mm: parseFloat($("vis-aruco-mm")?.value || "50") || 50,
-        fallback_width_mm: parseFloat($("vis-width-mm")?.value || "300") || 300,
-        threshold_c: parseFloat($("vis-thresh-c")?.value || "8") || 8,
+        ...visionOptsPayload(),
       });
       applySceneResponse(res, { resetPreviousSeams: true });
       toast(`Foto processada: ${res.candidate_seams.length} fenda(s) (${res.scene.calibration}).`);
+    } catch (err) { toast(err.message, true, 6000); }
+  }
+
+  async function loadProfilometerDemo() {
+    try {
+      state.lastFiducialDelta = null;
+      const res = await api("POST", "/scene/profilometer", { demo: true, warp_z_mm: 2.0 });
+      applySceneResponse(res, { resetPreviousSeams: true });
+      toast(`Perfilômetro 3D: ${res.candidate_seams.length} fenda(s) no frame ArUco.`);
+    } catch (err) { toast(err.message, true, 5000); }
+  }
+
+  async function loadProfilometerFile(file) {
+    if (!file) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const b64 = arrayBufferToB64(buf);
+      state.lastFiducialDelta = null;
+      const res = await api("POST", "/scene/profilometer", {
+        file_b64: b64,
+        filename: file.name,
+      });
+      applySceneResponse(res, { resetPreviousSeams: true });
+      toast(`Perfilômetro (${file.name}): ${res.candidate_seams.length} fenda(s) detectada(s).`);
     } catch (err) { toast(err.message, true, 6000); }
   }
 
@@ -5192,6 +5249,7 @@
       case "interface_butt": return { cls: "butt", text: "Topo" };
       case "concave_groove": return { cls: "fillet", text: "Canal" };
       case "vision_contour": return { cls: "vision", text: "Visão" };
+      case "profilometer_groove": return { cls: "vision", text: "Laser 3D" };
       default: return { cls: "lap", text: "Sobrep." };
     }
   }
@@ -5246,25 +5304,53 @@
     if ($("cam-loaded-state")) $("cam-loaded-state").hidden = !sc;
 
     if ($("cam-active-title") && sc) {
-      $("cam-active-title").textContent = sc.source === "vision_image"
-        ? "Foto da Bancada"
-        : (sc.title || "Montagem CAD");
+      const titleTxt = sc.source === "vision_image"
+        ? (sc.title || "Foto da Bancada")
+        : (sc.title || (sc.source === "profilometer_3d" ? "Perfilômetro 3D" : "Montagem CAD"));
+      $("cam-active-title").textContent = titleTxt;
+      $("cam-active-title").title = titleTxt;
     }
     const isCad = !!(sc && sc.source === "cad_assembly");
     const isVis = !!(sc && sc.source === "vision_image");
+    const isProf = !!(sc && sc.source === "profilometer_3d");
+    const hasMeshParts = isCad || isProf;
     if ($("cam-place-box")) $("cam-place-box").hidden = !isCad;
     if ($("cam-detect-box")) $("cam-detect-box").hidden = !isCad;
     if ($("cam-vis-opts-box")) $("cam-vis-opts-box").hidden = !isVis;
+    const advDet = $("cam-advanced-details");
+    if (advDet) {
+      advDet.hidden = !(isCad || isVis);
+      const sum = advDet.querySelector("summary");
+      if (sum) sum.textContent = isVis ? "Ajustes da câmera" : "Peças, posição e filtros";
+    }
     if ($("btn-seams-restore")) $("btn-seams-restore").hidden = !(sc && state.dismissedSeamIds.size > 0);
 
     const calEl = $("vis-calib-badge");
-    if (calEl) {
-      if (isVis) {
-        calEl.hidden = false;
-        calEl.textContent = sc.calibration || "Calibrado";
-        calEl.className = "cam-calib-badge" + (sc.aruco_detected ? "" : " manual");
-      } else {
-        calEl.hidden = true;
+    const fidCard = $("fiducial-card");
+    const showFidCard = isVis || isProf;
+    if (fidCard) fidCard.hidden = !showFidCard;
+
+    if (showFidCard) {
+      const fidOk = !!(sc.fiducial && sc.fiducial.detected);
+      const has6d = !!(fidOk && sc.fiducial.T_sensor_marker);
+      const markerId = sc.fiducial?.marker_id ?? 0;
+      if (calEl) {
+        calEl.textContent = (fidOk || sc.aruco_detected) ? `ArUco ID=${markerId}` : "Escala manual";
+        calEl.title = sc.calibration || (fidOk ? "Origem ancorada no ArUco (0,0,0)" : "Sem marcador ArUco detectado");
+        calEl.className = "cam-calib-badge" + ((fidOk || sc.aruco_detected) ? "" : " manual");
+      }
+      const btnSync = $("btn-fiducial-sync");
+      if (btnSync) btnSync.hidden = !has6d;
+      const lbl = $("fiducial-delta-lbl");
+      if (lbl) {
+        if (state.lastFiducialDelta) {
+          const d = state.lastFiducialDelta;
+          lbl.textContent = `Sincronizado · ΔX ${fmt(d.dx, 1)}, ΔY ${fmt(d.dy, 1)} mm · ΔRz ${fmt(d.drz, 1)}°`;
+          lbl.hidden = false;
+        } else {
+          lbl.textContent = "";
+          lbl.hidden = true;
+        }
       }
     }
 
@@ -5273,7 +5359,7 @@
     const partChipsEl = $("cam-part-chips");
     if (partChipsEl) {
       partChipsEl.replaceChildren();
-      if (isCad && (sc.parts || []).length) {
+      if (hasMeshParts && (sc.parts || []).length) {
         partChipsEl.hidden = false;
         for (const p of sc.parts) {
           const c = p.color || [130, 150, 170];
@@ -5480,18 +5566,28 @@
   $("btn-redetect").addEventListener("click", redetectCad);
   $("btn-vis-import").addEventListener("click", () => $("vis-file-input").click());
   $("vis-file-input").addEventListener("change", (e) => { if (e.target.files[0]) loadVisionFile(e.target.files[0]); e.target.value = ""; });
-  $("btn-vis-demo").addEventListener("click", loadVisionDemo);
+  if ($("btn-vis-demo-plates")) $("btn-vis-demo-plates").addEventListener("click", () => loadVisionDemo("two_plates"));
+  $("btn-vis-demo").addEventListener("click", () => loadVisionDemo(true));
+  if ($("btn-prof-import")) $("btn-prof-import").addEventListener("click", () => $("prof-file-input").click());
+  if ($("prof-file-input")) $("prof-file-input").addEventListener("change", (e) => { if (e.target.files[0]) loadProfilometerFile(e.target.files[0]); e.target.value = ""; });
+  if ($("btn-prof-demo")) $("btn-prof-demo").addEventListener("click", loadProfilometerDemo);
+  if ($("btn-fiducial-sync")) $("btn-fiducial-sync").addEventListener("click", () => syncPlaneFromFiducial({}));
+  if ($("btn-fiducial-open-cfg")) {
+    $("btn-fiducial-open-cfg").addEventListener("click", () => {
+      setSettingsOpen(true);
+      setConfigTab("sensor");
+    });
+  }
   $("btn-vis-redetect").addEventListener("click", () => {
     state.dismissedSeamIds.clear();
     if (state.lastVisionImgB64) {
       api("POST", "/scene/vision", {
         image_b64: state.lastVisionImgB64,
-        aruco_size_mm: parseFloat($("vis-aruco-mm")?.value || "50") || 50,
-        fallback_width_mm: parseFloat($("vis-width-mm")?.value || "300") || 300,
-        threshold_c: parseFloat($("vis-thresh-c")?.value || "8") || 8,
+        ...visionOptsPayload(),
       }).then((r) => applySceneResponse(r, { resetPreviousSeams: false })).catch((err) => toast(err.message, true));
     } else {
-      loadVisionDemo();
+      const demoMode = (state.scene?.title || "").includes("Duas Placas") ? "two_plates" : true;
+      loadVisionDemo(demoMode);
     }
   });
   $("btn-seams-all-top").addEventListener("click", () => {
@@ -5992,7 +6088,7 @@
     } else {
       renderCamPanel();
     }
-    await Promise.all([pollStatus(), compileNow(), loadCadDemoList(), loadSavedPlanes()]);
+    await Promise.all([pollStatus(), compileNow(), loadCadDemoList(), loadSavedPlanes(), loadFiducialConfig()]);
     fitView();
   }
 

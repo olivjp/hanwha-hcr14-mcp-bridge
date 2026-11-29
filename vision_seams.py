@@ -21,6 +21,7 @@ from scipy.interpolate import splprep, splev
 from skimage.morphology import skeletonize
 
 from cad_seams import CAD_PALETTE, _polyline_length_3d, _rdp_3d
+import fiducial
 
 
 def build_demo_vision_image() -> Tuple[bytes, Dict[str, Any]]:
@@ -81,25 +82,112 @@ def build_demo_vision_image() -> Tuple[bytes, Dict[str, Any]]:
     return bytes(buf), {"width_mm": w_mm, "height_mm": h_mm, "aruco_size_mm": aruco_mm}
 
 
-def _detect_aruco_homography(
-    gray: np.ndarray, aruco_size_mm: float
-) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], str]:
-    """Tenta calibrar via ArUco DICT_4X4_50 ou DICT_6X6_250 e retorna (H_px_to_mm, corners, msg)."""
-    h, w = gray.shape[:2]
-    for dict_id, dict_name in (
-        (cv2.aruco.DICT_4X4_50, "DICT_4X4_50"),
-        (cv2.aruco.DICT_6X6_250, "DICT_6X6_250"),
-    ):
-        dictionary = cv2.aruco.getPredefinedDictionary(dict_id)
-        params = cv2.aruco.DetectorParameters()
-        params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
-        detector = cv2.aruco.ArucoDetector(dictionary, params)
-        corners, ids, _ = detector.detectMarkers(gray)
-        if ids is None or len(ids) == 0:
-            continue
+def build_two_plates_demo_image(
+    shift_x_mm: float = 0.0,
+    shift_y_mm: float = 0.0,
+    rot_deg: float = 0.0,
+) -> Tuple[bytes, Dict[str, Any]]:
+    """Gera foto sintética realista de duas placas metálicas + ArUco DICT_4X4_50 ID=0 (50 mm).
 
-        pts_px = corners[0][0].astype(np.float64)
-        # Escala métrica em px/mm a partir das 4 arestas do marcador para centralizar na mesa
+    Permite deslocar e rotacionar a mesa inteira (placas + ArUco juntos) para provar que a
+    fenda extraída no frame {M} (ArUco = 0,0,0) permanece invariante ao movimento da mesa.
+    """
+    w_px, h_px = 1320, 1620
+    w_mm, h_mm = 440.0, 540.0
+    px_per_mm = w_px / w_mm
+
+    # Fundo claro/acetinado da bancada para que apenas a fenda escura entre as placas dispare
+    rng = np.random.default_rng(7)
+    base_gray = 186.0 + rng.normal(0.0, 2.0, size=(h_px, w_px)).astype(np.float32)
+    img = cv2.cvtColor(np.clip(base_gray, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+
+    # Transformação rígida do conjunto mesa (C0 no canto superior-esquerdo em (-192, +235) mm da foto;
+    # mapeado na bancada com placas centradas em (+185, -435) mm relativa ao C0)
+    c0_nom = np.array([-192.0 + float(shift_x_mm), 235.0 + float(shift_y_mm)], dtype=np.float64)
+    rad = math.radians(float(rot_deg))
+    c_r, s_r = math.cos(rad), math.sin(rad)
+
+    def local_to_px_f(xm: float, ym: float) -> Tuple[float, float]:
+        xw = c0_nom[0] + xm * c_r - ym * s_r
+        yw = c0_nom[1] + xm * s_r + ym * c_r
+        px = (xw + w_mm * 0.5) * px_per_mm
+        py = (h_mm * 0.5 - yw) * px_per_mm
+        return (px, py)
+
+    def local_to_px(xm: float, ym: float) -> Tuple[int, int]:
+        px, py = local_to_px_f(xm, ym)
+        return (int(round(px)), int(round(py)))
+
+    def poly_local(pts_m: List[Tuple[float, float]]) -> np.ndarray:
+        return np.asarray([local_to_px(x, y) for x, y in pts_m], dtype=np.int32)
+
+    # Plaqueta branca 70x70 mm centrada em torno do ArUco 50x50 mm (C0=(0,0), C2=(50,-50))
+    cv2.fillConvexPoly(img, poly_local([(-10, 10), (60, 10), (60, -60), (-10, -60)]), (246, 248, 250))
+
+    # Warp subpixel do marcador ArUco DICT_4X4_50 ID=0 (50x50 mm) em C0=(0,0)..C2=(50,-50)
+    aruco_mm = 50.0
+    m_res = 360
+    dic = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    marker_img = cv2.cvtColor(cv2.aruco.generateImageMarker(dic, 0, m_res), cv2.COLOR_GRAY2BGR)
+    src_m = np.array([[0, 0], [m_res - 1, 0], [m_res - 1, m_res - 1], [0, m_res - 1]], dtype=np.float32)
+    dst_m = np.array([
+        local_to_px_f(0.0, 0.0),
+        local_to_px_f(aruco_mm, 0.0),
+        local_to_px_f(aruco_mm, -aruco_mm),
+        local_to_px_f(0.0, -aruco_mm),
+    ], dtype=np.float32)
+    M_warp = cv2.getPerspectiveTransform(src_m, dst_m)
+    warped = cv2.warpPerspective(marker_img, M_warp, (w_px, h_px), flags=cv2.INTER_NEAREST)
+    mask_m = np.zeros((h_px, w_px), dtype=np.uint8)
+    cv2.fillConvexPoly(mask_m, np.round(dst_m).astype(np.int32), 255)
+    img[mask_m > 0] = warped[mask_m > 0]
+
+    # Duas placas metálicas no frame {M} (X > 0, Y < 0; centradas em (+185, -435) sobre o centro da bancada)
+    ts = np.linspace(0.0, 1.0, 40)
+    seam_pts = [(185.0 + 4.0 * math.sin(math.pi * float(t)), -381.0 - 108.0 * float(t)) for t in ts]
+    half_gap = 1.9
+    left_edge = [(x - half_gap, y) for x, y in seam_pts]
+    right_edge = [(x + half_gap, y) for x, y in seam_pts]
+
+    plate1 = [(102.0, -381.0), *left_edge, (102.0, -489.0)]
+    plate2 = [*right_edge, (268.0, -489.0), (268.0, -381.0)]
+    cv2.fillPoly(img, [poly_local(plate1)], (196, 202, 210))
+    cv2.fillPoly(img, [poly_local(plate2)], (192, 198, 206))
+    cv2.polylines(img, [poly_local(seam_pts)], False, (18, 22, 26), max(7, int(round(3.4 * px_per_mm))), lineType=cv2.LINE_AA)
+
+    ok, buf = cv2.imencode(".png", img)
+    if not ok:
+        raise RuntimeError("Falha ao codificar imagem demo de 2 placas.")
+    return bytes(buf), {
+        "width_mm": w_mm,
+        "height_mm": h_mm,
+        "aruco_size_mm": aruco_mm,
+        "expected_seam_x_mm": 185.0,
+        "shift": {"dx": shift_x_mm, "dy": shift_y_mm, "drz": rot_deg},
+    }
+
+
+def _detect_aruco_homography(
+    gray: np.ndarray,
+    aruco_size_mm: float,
+    *,
+    origin_mode: str = "fiducial",
+    marker_id: int = 0,
+    dictionary: str = "auto",
+    origin_anchor: str = "c0",
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[Dict[int, Dict[str, Any]]], Optional[int], str]:
+    """Detecta ArUco e devolve (H_px_to_mm, target_corners_px, all_markers, used_id, msg)."""
+    h, w = gray.shape[:2]
+    markers = fiducial.detect_fiducial_markers(gray, dictionary=dictionary)
+    if not markers:
+        return None, None, None, None, "Sem ArUco (escala manual)"
+
+    used_id = marker_id if marker_id in markers else next(iter(markers.keys()))
+    info = markers[used_id]
+    pts_px = info["corners_px"]
+    dict_name = info["dictionary"]
+
+    if str(origin_mode).lower() == "image_center":
         edge_px = [
             float(np.linalg.norm(pts_px[1] - pts_px[0])),
             float(np.linalg.norm(pts_px[2] - pts_px[1])),
@@ -107,17 +195,12 @@ def _detect_aruco_homography(
             float(np.linalg.norm(pts_px[0] - pts_px[3])),
         ]
         px_per_mm = (sum(edge_px) / 4.0) / max(aruco_size_mm, 1e-6)
-        # Mapeia os 4 cantos para coordenadas métricas relativas ao centro da imagem (+Y para cima)
         cx_px, cy_px = w * 0.5, h * 0.5
-        # Alinha os eixos da mesa ao marcador usando o vetor P0->P1 como direção base +X
         vx = pts_px[1] - pts_px[0]
         ux = vx / max(float(np.linalg.norm(vx)), 1e-9)
-        uy = np.array([-ux[1], ux[0]], dtype=np.float64)  # sentido horário na imagem -> -Y no plano cartesiano
-        # Define P0 em coordenadas métricas estimadas e garante distância exata aruco_size_mm entre cantos
         p0_mm = np.array([(pts_px[0][0] - cx_px) / px_per_mm, (cy_px - pts_px[0][1]) / px_per_mm])
-        # Converte vetores da imagem para plano cartesiano (+Y cima)
         ax_x = np.array([ux[0], -ux[1]], dtype=np.float64)
-        ax_y = np.array([-ax_x[1], ax_x[0]], dtype=np.float64)  # rot +90° (CCW no plano -> para baixo na imagem é -ax_y)
+        ax_y = np.array([-ax_x[1], ax_x[0]], dtype=np.float64)
         L = float(aruco_size_mm)
         pts_mm = np.array([
             p0_mm,
@@ -126,9 +209,24 @@ def _detect_aruco_homography(
             p0_mm - L * ax_y,
         ], dtype=np.float64)
         H, _ = cv2.findHomography(pts_px.astype(np.float32), pts_mm.astype(np.float32))
-        if H is not None:
-            return H.astype(np.float64), pts_px, f"ArUco {dict_name} calibrado ({px_per_mm:.2f} px/mm)"
-    return None, None, "Sem ArUco (escala manual)"
+        if H is None:
+            return None, None, markers, used_id, "Sem ArUco (escala manual)"
+        return (
+            H.astype(np.float64),
+            pts_px,
+            markers,
+            used_id,
+            f"ArUco {dict_name} ID={used_id} ({px_per_mm:.2f} px/mm · centro foto)",
+        )
+
+    H, reproj_err_mm, px_per_mm, _ = fiducial.compute_fiducial_homography(
+        pts_px, marker_size_mm=aruco_size_mm, origin_anchor=origin_anchor
+    )
+    anc_lbl = "C0" if str(origin_anchor).lower() == "c0" else "Centro"
+    msg = f"ArUco {dict_name} ID={used_id} · Origem {anc_lbl} (0,0,0) · {px_per_mm:.2f} px/mm"
+    if reproj_err_mm > 0.5:
+        msg += f" · err {reproj_err_mm:.2f} mm"
+    return H, pts_px, markers, used_id, msg
 
 
 def _trace_skeleton_chain(skel_bool: np.ndarray) -> Tuple[List[Tuple[float, float]], bool]:
@@ -228,6 +326,13 @@ def detect_vision_seams(
     min_length_mm: float = 15.0,
     threshold_c: float = 8.0,
     num_points: int = 60,
+    origin_mode: str = "fiducial",
+    marker_id: int = 0,
+    dictionary: str = "auto",
+    origin_anchor: str = "c0",
+    intrinsics: Optional[Dict[str, Any]] = None,
+    enhance_metal: bool = True,
+    fixed_marker_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Detecta múltiplas juntas numa foto da bancada e devolve cena + `CandidateSeam`."""
     raw_arr = np.frombuffer(image_bytes, dtype=np.uint8)
@@ -235,10 +340,21 @@ def detect_vision_seams(
     if img is None:
         raise ValueError("Não foi possível decodificar a imagem (use PNG ou JPG).")
 
+    undistorted = False
+    if intrinsics:
+        img, undistorted = fiducial.undistort_if_calibrated(img, intrinsics)
+
     h, w = img.shape[:2]
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
-    H_px_to_mm, aruco_corners, calib_label = _detect_aruco_homography(gray, float(aruco_size_mm))
+    H_px_to_mm, aruco_corners, all_markers, used_id, calib_label = _detect_aruco_homography(
+        gray,
+        float(aruco_size_mm),
+        origin_mode=origin_mode,
+        marker_id=int(marker_id),
+        dictionary=dictionary,
+        origin_anchor=origin_anchor,
+    )
     if H_px_to_mm is None:
         w_mm = max(40.0, float(fallback_width_mm))
         px_per_mm = w / w_mm
@@ -247,16 +363,74 @@ def detect_vision_seams(
             [0.0, -1.0 / px_per_mm, 0.5 * h / px_per_mm],
             [0.0, 0.0, 1.0],
         ], dtype=np.float64)
+        fiducial_info: Dict[str, Any] = {
+            "detected": False,
+            "origin_mode": str(origin_mode),
+            "origin_anchor": str(origin_anchor),
+            "marker_id": int(marker_id),
+            "marker_size_mm": float(aruco_size_mm),
+            "undistorted": undistorted,
+        }
+    else:
+        pose6d = fiducial.estimate_marker_pose_6d(
+            aruco_corners,
+            gray.shape,
+            marker_size_mm=float(aruco_size_mm),
+            origin_anchor=origin_anchor,
+            intrinsics=intrinsics,
+        )
+        m_meta = (all_markers or {}).get(used_id, {})
+        corners_h = H_px_to_mm @ np.column_stack((aruco_corners, np.ones(4, dtype=np.float64))).T
+        corners_loc = (corners_h[:2] / corners_h[2]).T
+        edge_px = [
+            float(np.linalg.norm(aruco_corners[1] - aruco_corners[0])),
+            float(np.linalg.norm(aruco_corners[2] - aruco_corners[1])),
+            float(np.linalg.norm(aruco_corners[3] - aruco_corners[2])),
+            float(np.linalg.norm(aruco_corners[0] - aruco_corners[3])),
+        ]
+        fiducial_info = {
+            "detected": True,
+            "marker_id": int(used_id) if used_id is not None else int(marker_id),
+            "dictionary": m_meta.get("dictionary", "DICT_4X4_50"),
+            "marker_size_mm": float(aruco_size_mm),
+            "origin_mode": str(origin_mode),
+            "origin_anchor": str(origin_anchor),
+            "px_per_mm": round((sum(edge_px) / 4.0) / max(float(aruco_size_mm), 1e-6), 3),
+            "corners_local": [[round(float(x), 2), round(float(y), 2)] for x, y in corners_loc],
+            "pose_sensor": pose6d["pose_sensor"],
+            "T_sensor_marker": pose6d["T_sensor_marker"].tolist(),
+            "reproj_err_px": pose6d["reproj_err_px"],
+            "approximate_intrinsics": pose6d["approximate_intrinsics"],
+            "undistorted": undistorted,
+        }
+        if fixed_marker_id is not None and all_markers and int(fixed_marker_id) in all_markers:
+            fx_corners = all_markers[int(fixed_marker_id)]["corners_px"]
+            fx_pose = fiducial.estimate_marker_pose_6d(
+                fx_corners,
+                gray.shape,
+                marker_size_mm=float(aruco_size_mm),
+                origin_anchor=origin_anchor,
+                intrinsics=intrinsics,
+            )
+            fiducial_info["fixed_marker_id"] = int(fixed_marker_id)
+            fiducial_info["T_sensor_fixed_marker"] = fx_pose["T_sensor_marker"].tolist()
 
-    # Calcula limites métricos da foto inteira no plano de trabalho
+    # Calcula cantos reais da imagem no plano local {M} (TL, TR, BR, BL)
     img_corners_px = np.array([[0.0, 0.0, 1.0], [w, 0.0, 1.0], [w, h, 1.0], [0.0, h, 1.0]], dtype=np.float64).T
     corners_mm_h = H_px_to_mm @ img_corners_px
     corners_mm = (corners_mm_h[:2] / corners_mm_h[2]).T
     xmin, ymin = float(corners_mm[:, 0].min()), float(corners_mm[:, 1].min())
     xmax, ymax = float(corners_mm[:, 0].max()), float(corners_mm[:, 1].max())
+    plate_quad_local = {
+        "tl": [round(float(corners_mm[0, 0]), 2), round(float(corners_mm[0, 1]), 2)],
+        "tr": [round(float(corners_mm[1, 0]), 2), round(float(corners_mm[1, 1]), 2)],
+        "br": [round(float(corners_mm[2, 0]), 2), round(float(corners_mm[2, 1]), 2)],
+        "bl": [round(float(corners_mm[3, 0]), 2), round(float(corners_mm[3, 1]), 2)],
+    }
 
-    # Segmentação clássica multi-componente com máscara sobre ArUco e bordas
-    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    # Segmentação clássica multi-componente com realce opcional para chapas metálicas + máscara do ArUco
+    proc_gray = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray) if enhance_metal else gray
+    blur = cv2.GaussianBlur(proc_gray, (5, 5), 0)
     block = max(15, int(min(h, w) * 0.045) | 1)
     thresh = cv2.adaptiveThreshold(
         blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, block, float(threshold_c)
@@ -271,13 +445,19 @@ def detect_vision_seams(
     clean[:, :margin] = 0
     clean[:, w - margin :] = 0
 
-    if aruco_corners is not None:
-        pad = max(38, int(round(max(w, h) * 0.045)))
-        ax0 = max(0, int(math.floor(float(aruco_corners[:, 0].min()))) - pad)
-        ax1 = min(w, int(math.ceil(float(aruco_corners[:, 0].max()))) + pad)
-        ay0 = max(0, int(math.floor(float(aruco_corners[:, 1].min()))) - pad)
-        ay1 = min(h, int(math.ceil(float(aruco_corners[:, 1].max()))) + pad)
-        clean[ay0:ay1, ax0:ax1] = 0
+    if all_markers:
+        for m_data in all_markers.values():
+            mc = np.asarray(m_data["corners_px"], dtype=np.float64)
+            center = np.mean(mc, axis=0)
+            max_edge = max(
+                float(np.linalg.norm(mc[1] - mc[0])),
+                float(np.linalg.norm(mc[2] - mc[1])),
+                float(np.linalg.norm(mc[3] - mc[2])),
+                float(np.linalg.norm(mc[0] - mc[3])),
+            )
+            scale_pad = 1.0 + max(0.45, 76.0 / max(max_edge, 1.0))
+            poly_exp = center + (mc - center) * scale_pad
+            cv2.fillConvexPoly(clean, np.round(poly_exp).astype(np.int32), 0)
 
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(clean)
     candidate_seams: List[Dict[str, Any]] = []
@@ -344,6 +524,10 @@ def detect_vision_seams(
     ok_enc, jpg_buf = cv2.imencode(".jpg", preview, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
     data_url = "data:image/jpeg;base64," + base64.b64encode(bytes(jpg_buf)).decode("ascii") if ok_enc else ""
 
+    bl = plate_quad_local["bl"]
+    br = plate_quad_local["br"]
+    tr = plate_quad_local["tr"]
+    tl = plate_quad_local["tl"]
     plate_part = {
         "id": "bancada_visao",
         "name": "Foto da Bancada",
@@ -351,14 +535,14 @@ def detect_vision_seams(
         "tri_count": 2,
         "bounds": {"min": [round(xmin, 2), round(ymin, 2), -2.0], "max": [round(xmax, 2), round(ymax, 2), 0.0]},
         "vertices": [
-            round(xmin, 2), round(ymin, 2), -2.0,
-            round(xmax, 2), round(ymin, 2), -2.0,
-            round(xmax, 2), round(ymax, 2), -2.0,
-            round(xmin, 2), round(ymax, 2), -2.0,
-            round(xmin, 2), round(ymin, 2), 0.0,
-            round(xmax, 2), round(ymin, 2), 0.0,
-            round(xmax, 2), round(ymax, 2), 0.0,
-            round(xmin, 2), round(ymax, 2), 0.0,
+            bl[0], bl[1], -2.0,
+            br[0], br[1], -2.0,
+            tr[0], tr[1], -2.0,
+            tl[0], tl[1], -2.0,
+            bl[0], bl[1], 0.0,
+            br[0], br[1], 0.0,
+            tr[0], tr[1], 0.0,
+            tl[0], tl[1], 0.0,
         ],
         "faces": [0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7],
         "crease_edges": [],
@@ -369,6 +553,8 @@ def detect_vision_seams(
             "source": "vision_image",
             "calibration": calib_label,
             "aruco_detected": aruco_corners is not None,
+            "fiducial": fiducial_info,
+            "plate_quad_local": plate_quad_local,
             "plate_bounds_local": {
                 "xmin": round(xmin, 2),
                 "xmax": round(xmax, 2),

@@ -129,21 +129,44 @@
         <!-- Estado A: Nenhuma peça/foto carregada -->
         <div id="cam-empty-state" class="cam-box">
           <div class="seg wide" id="cam-source-seg" role="group" aria-label="Origem da peça">
-            <button type="button" data-src="cad" class="active" aria-pressed="true">Arquivo CAD</button>
-            <button type="button" data-src="vision" aria-pressed="false">Foto</button>
+            <button type="button" data-src="cad" class="active" aria-pressed="true">CAD</button>
+            <button type="button" data-src="vision" aria-pressed="false">Câmera</button>
+            <button type="button" data-src="profilometer" aria-pressed="false">Perfilômetro</button>
           </div>
 
           <div id="cam-cad-box" class="cam-box">
             <input id="cad-file-input" type="file" accept=".obj,.stl,.step,.stp" multiple hidden />
             <button id="btn-cad-import" type="button" class="primary-btn full">Abrir arquivo CAD (.obj / .stl)</button>
-            <div class="cam-subhead">Ou testar um exemplo</div>
+            <div class="cam-subhead">Exemplos</div>
             <div id="cam-demo-list" class="cam-demo-list"></div>
           </div>
 
           <div id="cam-vis-box" class="cam-box" hidden>
             <input id="vis-file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
             <button id="btn-vis-import" type="button" class="primary-btn full">Abrir foto da bancada</button>
-            <button id="btn-vis-demo" type="button" class="ghost-btn full">Testar foto demo (ArUco)</button>
+            <div class="cam-subhead">Exemplos</div>
+            <div class="cam-demo-list">
+              <button id="btn-vis-demo-plates" type="button" class="cam-demo-btn">
+                <strong>2 Placas Metálicas + ArUco (50 mm)</strong>
+                <small>Fenda entre chapas ancorada em C0 (0,0,0)</small>
+              </button>
+              <button id="btn-vis-demo" type="button" class="cam-demo-btn">
+                <strong>Bancada com 3 Fendas + ArUco</strong>
+                <small>Senoide, contorno fechado e reta planar</small>
+              </button>
+            </div>
+          </div>
+
+          <div id="cam-prof-box" class="cam-box" hidden>
+            <input id="prof-file-input" type="file" accept=".csv,.xyz,.txt,.npy" hidden />
+            <button id="btn-prof-import" type="button" class="primary-btn full">Abrir nuvem 3D (.csv / .xyz / .npy)</button>
+            <div class="cam-subhead">Exemplos</div>
+            <div class="cam-demo-list">
+              <button id="btn-prof-demo" type="button" class="cam-demo-btn">
+                <strong>2 Placas Metálicas (Laser 3D)</strong>
+                <small>Chapas em Z=0 com fenda no frame ArUco</small>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -151,10 +174,19 @@
         <div id="cam-loaded-state" class="cam-box" hidden>
           <div id="cam-active-bar" class="cam-active-bar">
             <span id="cam-active-title" class="cam-active-title"></span>
-            <button id="btn-scene-clear" type="button" class="tiny-btn cam-clear-btn" title="Remover peça/foto e suas juntas">Trocar / Limpar</button>
+            <button id="btn-scene-clear" type="button" class="tiny-btn cam-clear-btn" title="Trocar ou remover peça/foto e suas juntas">Trocar</button>
           </div>
 
-          <div id="vis-calib-badge" class="cam-calib-badge" hidden></div>
+          <div id="fiducial-card" class="fiducial-card" hidden>
+            <div class="fiducial-strip-row">
+              <span id="vis-calib-badge" class="cam-calib-badge"></span>
+              <div class="fiducial-card-actions">
+                <button id="btn-fiducial-sync" type="button" class="tiny-btn fid-sync-btn" title="Calcula ^B T_M pela pose atual do robô + ArUco e atualiza o plano ativo">Sincronizar</button>
+                <button id="btn-fiducial-open-cfg" type="button" class="tiny-btn quiet" title="Configurações → Sensor (Eye-in-Hand / ArUco)" aria-label="Configurar sensor">Sensor</button>
+              </div>
+            </div>
+            <span id="fiducial-delta-lbl" class="hint fid-delta-lbl" hidden></span>
+          </div>
           <div id="cam-part-chips" class="part-chips" hidden></div>
 
           <div id="cam-seams-section" class="cam-section">
@@ -162,12 +194,15 @@
               <span class="cam-subhead">Onde selar</span>
               <span id="cam-seams-count" class="cam-count-lbl">0 selecionadas</span>
             </div>
-            <p class="hint cam-tight-hint">Clique na peça 3D ou marque:</p>
-            <div class="cam-btn-row">
-              <button id="btn-seams-all-top" type="button" class="tiny-btn">Todas</button>
-              <button id="btn-seams-none" type="button" class="tiny-btn">Nenhuma</button>
-              <button id="btn-seams-opt" type="button" class="tiny-btn" hidden title="Reordena juntas selecionadas para menor deslocamento">Otimizar</button>
-              <button id="btn-seams-restore" type="button" class="tiny-btn" hidden title="Mostrar novamente as juntas removidas">Restaurar</button>
+            <div class="cam-btn-row cam-seams-toolbar">
+              <div class="cam-btn-group">
+                <button id="btn-seams-all-top" type="button" class="tiny-btn">Todas</button>
+                <button id="btn-seams-none" type="button" class="tiny-btn">Nenhuma</button>
+              </div>
+              <div class="cam-btn-group cam-btn-group-right">
+                <button id="btn-seams-opt" type="button" class="tiny-btn" hidden title="Reordena juntas selecionadas para menor deslocamento">Otimizar</button>
+                <button id="btn-seams-restore" type="button" class="tiny-btn" hidden title="Mostrar novamente as juntas removidas">Restaurar</button>
+              </div>
             </div>
             <div id="cam-seams-list" class="cam-seams-list"></div>
           </div>
@@ -214,9 +249,23 @@
               <div id="cam-vis-opts-box" class="cam-subbox" hidden>
                 <div class="cam-subhead">Calibração &amp; imagem</div>
                 <div class="grid-3">
-                  <label for="vis-aruco-mm">ArUco<span class="num-wrap"><input id="vis-aruco-mm" type="number" min="10" max="300" step="5" value="50" /><span class="num-unit">mm</span></span></label>
+                  <label for="vis-aruco-mm">ArUco<span class="num-wrap"><input id="vis-aruco-mm" type="number" min="10" max="300" step="0.5" value="50" /><span class="num-unit">mm</span></span></label>
                   <label for="vis-width-mm">Larg.<span class="num-wrap"><input id="vis-width-mm" type="number" min="50" max="1500" step="10" value="300" /><span class="num-unit">mm</span></span></label>
                   <label for="vis-thresh-c">Contr.<span class="num-wrap"><input id="vis-thresh-c" type="number" min="2" max="30" step="1" value="8" /><span class="num-unit">C</span></span></label>
+                </div>
+                <div class="grid-2">
+                  <label for="vis-origin-mode">Origem
+                    <select id="vis-origin-mode" class="cam-select">
+                      <option value="fiducial" selected>ArUco (0,0,0)</option>
+                      <option value="image_center">Centro da foto</option>
+                    </select>
+                  </label>
+                  <label for="vis-origin-anchor">Âncora ArUco
+                    <select id="vis-origin-anchor" class="cam-select">
+                      <option value="c0" selected>Canto C0</option>
+                      <option value="center">Centro</option>
+                    </select>
+                  </label>
                 </div>
                 <button id="btn-vis-redetect" type="button" class="ghost-btn full">Reprocessar foto</button>
               </div>
@@ -466,6 +515,7 @@
       </div>
       <div class="cfg-tabs" role="tablist" aria-label="Categorias de configuração">
         <button id="cfg-tab-frame" type="button" role="tab" aria-selected="true" aria-controls="cfg-pane-frame" data-cfg-tab="frame" class="cfg-tab active">Peça</button>
+        <button id="cfg-tab-sensor" type="button" role="tab" aria-selected="false" aria-controls="cfg-pane-sensor" data-cfg-tab="sensor" class="cfg-tab">Sensor</button>
         <button id="cfg-tab-tool" type="button" role="tab" aria-selected="false" aria-controls="cfg-pane-tool" data-cfg-tab="tool" class="cfg-tab">Bico &amp; Makita</button>
         <button id="cfg-tab-speed" type="button" role="tab" aria-selected="false" aria-controls="cfg-pane-speed" data-cfg-tab="speed" class="cfg-tab">Velocidade</button>
         <button id="cfg-tab-bridge" type="button" role="tab" aria-selected="false" aria-controls="cfg-pane-bridge" data-cfg-tab="bridge" class="cfg-tab">Ponte</button>
@@ -543,7 +593,72 @@
           </div>
         </div>
 
-        <!-- Aba 2: Ferramenta & Pistola -->
+        <!-- Aba 2: Sensor, Fiducial & Perfilômetro -->
+        <div id="cfg-pane-sensor" class="cfg-pane" role="tabpanel" aria-labelledby="cfg-tab-sensor" hidden>
+          <div class="group">
+            <div class="group-title"><span>Montagem do sensor &amp; ArUco</span></div>
+            <label class="field-stack" for="fid-mount-mode">Onde a câmera / perfilômetro está montado
+              <select id="fid-mount-mode" class="cam-select">
+                <option value="eye_in_hand">Eye-in-Hand (suporte no punho Makita)</option>
+                <option value="eye_to_hand">Eye-to-Hand (pórtico fixo na base)</option>
+                <option value="dual_aruco">Dual-ArUco (ID 0 mesa + ID 1 robô)</option>
+                <option value="tcp_3pt">Manual (Calibrar 3 pts TCP)</option>
+              </select>
+            </label>
+            <div class="grid-2">
+              <label for="fid-dict">Dicionário ArUco
+                <select id="fid-dict" class="cam-select">
+                  <option value="DICT_4X4_50">DICT_4X4_50 (padrão)</option>
+                  <option value="DICT_6X6_250">DICT_6X6_250</option>
+                  <option value="auto">Automático</option>
+                </select>
+              </label>
+              <label for="fid-anchor">Âncora (0,0,0)
+                <select id="fid-anchor" class="cam-select">
+                  <option value="c0">Canto C0</option>
+                  <option value="center">Centro geométrico</option>
+                </select>
+              </label>
+            </div>
+            <div class="grid-2">
+              <label for="fid-id">ID marcador mesa<span class="num-wrap"><input id="fid-id" type="number" min="0" max="999" step="1" value="0" /><span class="num-unit">ID</span></span></label>
+              <label for="fid-size">Lado aferido<span class="num-wrap"><input id="fid-size" type="number" min="5" max="500" step="0.1" value="50" /><span class="num-unit">mm</span></span></label>
+            </div>
+          </div>
+
+          <div class="group">
+            <div class="group-title"><span>Trava planar &amp; segurança</span></div>
+            <label class="check" for="fid-planar-lock"><input id="fid-planar-lock" type="checkbox" checked /> Travar mesa horizontal (Rx = Ry = 0°)</label>
+            <label class="check" for="fid-lock-z"><input id="fid-lock-z" type="checkbox" checked /> Travar altura Z da mesa no valor nominal</label>
+            <div class="grid-2">
+              <label for="fid-table-z">Z da mesa<span class="num-wrap"><input id="fid-table-z" type="number" step="0.1" value="-13.7" /><span class="num-unit">mm</span></span></label>
+              <label for="fid-max-shift">Salto máx.<span class="num-wrap"><input id="fid-max-shift" type="number" min="5" max="2000" step="5" value="250" /><span class="num-unit">mm</span></span></label>
+            </div>
+          </div>
+
+          <details id="fid-adv-details" class="cam-details sensor-adv-details">
+            <summary>Calibração avançada do suporte (CAD)</summary>
+            <div class="cam-details-body">
+              <p class="hint">Cotas do suporte 3D relativas ao flange/TCP (<code>^E T_S</code> / <code>^B T_S</code>):</p>
+              <div class="grid-3">
+                <label for="fid-sx">X<span class="num-wrap"><input id="fid-sx" type="number" step="0.5" value="0" /><span class="num-unit">mm</span></span></label>
+                <label for="fid-sy">Y<span class="num-wrap"><input id="fid-sy" type="number" step="0.5" value="65" /><span class="num-unit">mm</span></span></label>
+                <label for="fid-sz">Z<span class="num-wrap"><input id="fid-sz" type="number" step="0.5" value="-80" /><span class="num-unit">mm</span></span></label>
+                <label for="fid-srx">Rx<span class="num-wrap"><input id="fid-srx" type="number" step="0.5" value="0" /><span class="num-unit">°</span></span></label>
+                <label for="fid-sry">Ry<span class="num-wrap"><input id="fid-sry" type="number" step="0.5" value="0" /><span class="num-unit">°</span></span></label>
+                <label for="fid-srz">Rz<span class="num-wrap"><input id="fid-srz" type="number" step="0.5" value="0" /><span class="num-unit">°</span></span></label>
+              </div>
+              <button id="btn-fid-sim-shift" type="button" class="ghost-btn full">Testar mesa deslocada (+35, −15 mm, +4°)</button>
+            </div>
+          </details>
+
+          <div class="fid-cfg-actions">
+            <button id="btn-fid-save" type="button" class="primary-btn full">Salvar calibração do sensor</button>
+            <p id="fid-cfg-status" class="hint" role="status"></p>
+          </div>
+        </div>
+
+        <!-- Aba 3: Ferramenta & Pistola -->
         <div id="cfg-pane-tool" class="cfg-pane" role="tabpanel" aria-labelledby="cfg-tab-tool" hidden>
           <div class="group">
             <div class="group-title"><span>Ferramenta (bico)</span></div>

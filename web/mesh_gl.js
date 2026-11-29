@@ -484,16 +484,29 @@
       }
 
       // 2. Foto da bancada texturizada no modo Visão
-      if (scene && scene.source === "vision_image" && visionTex && scene.plate_bounds_local) {
-        const pb = scene.plate_bounds_local;
-        const qPos = new Float32Array([
-          pb.xmin, pb.ymin, 0.15,
-          pb.xmax, pb.ymin, 0.15,
-          pb.xmax, pb.ymax, 0.15,
-          pb.xmin, pb.ymin, 0.15,
-          pb.xmax, pb.ymax, 0.15,
-          pb.xmin, pb.ymax, 0.15,
-        ]);
+      if (scene && scene.source === "vision_image" && visionTex && (scene.plate_quad_local || scene.plate_bounds_local)) {
+        let qPos;
+        if (scene.plate_quad_local) {
+          const q = scene.plate_quad_local;
+          qPos = new Float32Array([
+            q.bl[0], q.bl[1], 0.15,
+            q.br[0], q.br[1], 0.15,
+            q.tr[0], q.tr[1], 0.15,
+            q.bl[0], q.bl[1], 0.15,
+            q.tr[0], q.tr[1], 0.15,
+            q.tl[0], q.tl[1], 0.15,
+          ]);
+        } else {
+          const pb = scene.plate_bounds_local;
+          qPos = new Float32Array([
+            pb.xmin, pb.ymin, 0.15,
+            pb.xmax, pb.ymin, 0.15,
+            pb.xmax, pb.ymax, 0.15,
+            pb.xmin, pb.ymin, 0.15,
+            pb.xmax, pb.ymax, 0.15,
+            pb.xmin, pb.ymax, 0.15,
+          ]);
+        }
         const qUV = new Float32Array([0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0]);
         gl.useProgram(texProg);
         gl.disableVertexAttribArray(2);
@@ -513,7 +526,63 @@
         gl.drawArrays(gl.TRIANGLES, 0, 6);
       }
 
-      // 3. Peças CAD sólidas + arestas vivas
+      // 2b. Plaquinha fiducial ArUco DICT_4X4_50 ID=0 (50 mm + zona branca) na origem (0,0,0)
+      if (scene && scene.fiducial && scene.fiducial.detected) {
+        const L = Number(scene.fiducial.marker_size_mm) || 50;
+        const c = Array.isArray(scene.fiducial.corners_local) && scene.fiducial.corners_local.length === 4
+          ? scene.fiducial.corners_local
+          : [[0, 0], [L, 0], [L, -L], [0, -L]];
+        const fPos = [], fNrm = [], fCol = [];
+        const pushQuad = (pts, z, rgb) => {
+          const r = rgb[0] / 255, g = rgb[1] / 255, b = rgb[2] / 255;
+          for (const idx of [0, 2, 1, 0, 3, 2]) {
+            fPos.push(pts[idx][0], pts[idx][1], z);
+            fNrm.push(0, 0, 1);
+            fCol.push(r, g, b);
+          }
+        };
+        const bilerp = (u, v) => {
+          const x0 = c[0][0] + (c[1][0] - c[0][0]) * u;
+          const y0 = c[0][1] + (c[1][1] - c[0][1]) * u;
+          const x1 = c[3][0] + (c[2][0] - c[3][0]) * u;
+          const y1 = c[3][1] + (c[2][1] - c[3][1]) * u;
+          return [x0 + (x1 - x0) * v, y0 + (y1 - y0) * v];
+        };
+        // Borda discreta e zona branca de 10 mm ao redor do marcador 50x50 mm
+        const borderPts = [bilerp(-0.24, -0.24), bilerp(1.24, -0.24), bilerp(1.24, 1.24), bilerp(-0.24, 1.24)];
+        pushQuad(borderPts, 0.20, [148, 163, 184]);
+        const padPts = [bilerp(-0.2, -0.2), bilerp(1.2, -0.2), bilerp(1.2, 1.2), bilerp(-0.2, 1.2)];
+        pushQuad(padPts, 0.26, [246, 248, 250]);
+        // Grade binária 6x6 exata do ArUco DICT_4X4_50 ID=0
+        const ARUCO_ID0 = [
+          [0, 0, 0, 0, 0, 0],
+          [0, 1, 0, 1, 1, 0],
+          [0, 0, 1, 0, 1, 0],
+          [0, 0, 0, 1, 1, 0],
+          [0, 0, 0, 1, 0, 0],
+          [0, 0, 0, 0, 0, 0],
+        ];
+        for (let r = 0; r < 6; r++) {
+          for (let col = 0; col < 6; col++) {
+            const u0 = col / 6, u1 = (col + 1) / 6;
+            const v0 = r / 6, v1 = (r + 1) / 6;
+            const rgb = ARUCO_ID0[r][col] ? [248, 250, 252] : [20, 24, 30];
+            pushQuad([bilerp(u0, v0), bilerp(u1, v0), bilerp(u1, v1), bilerp(u0, v1)], 0.34, rgb);
+          }
+        }
+        // Pino discreto da origem C0 (0,0,0)
+        pushQuad([bilerp(-0.04, -0.04), bilerp(0.08, -0.04), bilerp(0.08, 0.08), bilerp(-0.04, 0.08)], 0.44, [14, 165, 233]);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, dynPos);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(fPos), gl.DYNAMIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, dynNrm);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(fNrm), gl.DYNAMIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, dynCol);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(fCol), gl.DYNAMIC_DRAW);
+        drawLitBuffers(dynPos, dynNrm, dynCol, Math.floor(fPos.length / 3), mvp, modelFr, eye, 0.98, [0, 0, 0], 0.06);
+      }
+
+      // 3. Peças CAD e Perfilômetro 3D sólidas + arestas vivas
       const xrayQueue = [];
       if (scene && scene.parts && scene.source !== "vision_image") {
         for (const p of scene.parts) {
