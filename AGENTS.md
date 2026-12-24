@@ -47,3 +47,14 @@
 5. **Respect the 60-second HTTP timeout:** Split long trajectories into batches taking less than ~45 seconds each.
 6. **Always disarm when done:** Call `hcr14_arm_control(armed=false)` immediately after completing a routine or on any error.
 7. **On any unexpected behavior:** Call `hcr14_emergency_stop()` immediately.
+
+---
+
+## 3. Execution Mode & Verification Contract (`verify`)
+
+- **Execution mode:** **Local-only** for real robot/Modbus TCP/camera/hardware sessions (`192.168.1.104:502`). Pure software refactors/PRs can run in cloud/isolated branches as long as heavy ML weights (`models/*.pt`) stay outside Git (stored on Google Drive Data Lake).
+- **Mandatory `verify` command (offline, zero hardware risk) before finishing any code edit:**
+  ```bash
+  python -m unittest discover -s tests -p "test_*.py" -v
+  ```
+- **Done criteria:** All discovered unit tests pass with exit code `0`, `bridge_settings.json` and `*.pt` remain untracked (ignored by `.gitignore`).
